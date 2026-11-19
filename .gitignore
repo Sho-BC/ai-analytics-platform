@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+dist/
+
+# Source market data (not tracked by Git)
+data/*
+!data/.gitkeep
