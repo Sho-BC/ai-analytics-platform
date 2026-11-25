@@ -1,4 +1,5 @@
 ﻿import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,11 +7,15 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from openai import APIConnectionError, APITimeoutError, RateLimitError
 from openpyxl import Workbook
+from pydantic import ValidationError
 
 import analytics
+import databricks_store
+import knowledge_admin
 import main
 
 SHARE_SQL = (
@@ -37,6 +42,34 @@ def write_sales(path: Path, rows: list[tuple[int, str, int]]) -> None:
         sheet.append([yearmonth, f"{yearmonth // 100}-{yearmonth % 100:02d}", brand, units])
     workbook.save(path)
     workbook.close()
+
+
+class FrontendServingTests(unittest.TestCase):
+    def test_frontend_and_api_share_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "index.html").write_text("<html>frontend</html>", encoding="utf-8")
+            (root / "assets").mkdir()
+            (root / "assets" / "app.js").write_text("console.log('frontend');", encoding="utf-8")
+            app = FastAPI()
+
+            @app.get("/api/health")
+            def health() -> dict[str, str]:
+                return {"status": "ok"}
+
+            with patch.dict(os.environ, {"FRONTEND_DIST_DIR": directory}):
+                main.mount_frontend(app)
+            with TestClient(app) as client:
+                self.assertIn("frontend", client.get("/").text)
+                self.assertEqual(client.get("/assets/app.js").status_code, 200)
+                self.assertEqual(client.get("/api/health").json(), {"status": "ok"})
+                self.assertEqual(client.get("/api/missing").status_code, 404)
+
+    def test_missing_frontend_directory_fails_at_startup(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            missing = str(Path(directory) / "missing")
+            with patch.dict(os.environ, {"FRONTEND_DIST_DIR": missing}), self.assertRaises(RuntimeError):
+                main.mount_frontend(FastAPI())
 
 
 class ChatTests(unittest.TestCase):
@@ -210,6 +243,128 @@ class ChatTests(unittest.TestCase):
     def test_planner_json_wrapped_in_text_is_accepted(self) -> None:
         self.assertEqual(main.parse_json_object('```json\n{"action": "reply"}\n```'), {"action": "reply"})
 
+    @patch.object(analytics, "ENABLED_PRODUCTS", ("TV", "BAR"))
+    def test_nested_sources_have_distinct_tables_and_dataset_context(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            expected: dict[str, tuple[str, str, int]] = {}
+            for product, frequency, units in (
+                ("TV", "Monthly", 100), ("TV", "Weekly", 10),
+                ("BAR", "Monthly", 200), ("BAR", "Weekly", 20),
+            ):
+                folder = root / product / frequency
+                folder.mkdir(parents=True)
+                workbook = Workbook()
+                sheet = workbook.active
+                assert sheet is not None
+                sheet.append(["YEARMONTH" if frequency == "Monthly" else "YEARWEEK", "BRAND", "UNITS"])
+                sheet.append([202601, "BRAND", units])
+                sheet.append([202602, "BRAND", units])
+                workbook.save(folder / "sales.xlsx")
+                workbook.close()
+                expected[f"{product.lower()}_{frequency.lower()}"] = (product, frequency, units * 2)
+
+            store = analytics.DataStore(root)
+            snapshot = store.snapshot()
+            self.assertEqual({table.name for table in snapshot.tables}, set(expected))
+            for table in snapshot.tables:
+                product, frequency, total = expected[table.name]
+                self.assertEqual((table.product, table.frequency), (product, frequency))
+                self.assertEqual(table.source, f"{product}/{frequency}/sales.xlsx")
+                self.assertEqual(store.run_query(f'SELECT SUM(UNITS) FROM "{table.name}"')["rows"], [[total]])
+            self.assertIn("テーブル tv_weekly: 202601 〜 202602（YEARWEEK）", store.coverage_text())
+            with patch.object(main, "datastore", store), patch.object(main, "OpenAI") as factory:
+                ai = factory.return_value.__enter__.return_value
+                ai.chat.completions.create.side_effect = [
+                    plan(action="query", sql="SELECT SUM(UNITS) AS units FROM tv_weekly"),
+                    reply("TVの週次データです。"),
+                ]
+                response = self.post([{"role": "user", "content": "TVの週次データの販売数量"}])
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["analysis"]["rows"], [[20]])
+            planner_call, summary_call = ai.chat.completions.create.call_args_list
+            context = planner_call.kwargs["messages"][0]["content"]
+            self.assertIn("商品 TV、データ粒度 Weekly", context)
+            self.assertIn("商品 BAR、データ粒度 Monthly", context)
+            self.assertIn("TV/Weekly/sales.xlsx", context)
+            self.assertIn("YEARWEEK", summary_call.kwargs["messages"][1]["content"])
+
+    @patch.object(analytics, "ENABLED_PRODUCTS", ("TV", "BAR"))
+    def test_nested_source_moves_and_updates_are_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "TV" / "Monthly" / "sales.xlsx"
+            second = root / "BAR" / "Monthly" / "sales.xlsx"
+            first.parent.mkdir(parents=True)
+            second.parent.mkdir(parents=True)
+            write_sales(first, [(202601, "BRAND", 10)])
+            (first.parent / "~$sales.xlsx").write_bytes(b"Excel lock file")
+            store = analytics.DataStore(root)
+            self.assertEqual(store.run_query("SELECT SUM(UNITS) FROM tv_monthly")["rows"], [[10]])
+            stamp = first.stat().st_mtime_ns
+            first.rename(second)
+            self.assertEqual(second.stat().st_mtime_ns, stamp)
+            self.assertEqual(store.run_query("SELECT SUM(UNITS) FROM bar_monthly")["rows"], [[10]])
+            self.assertEqual([table.name for table in store.snapshot().tables], ["bar_monthly"])
+            write_sales(second, [(202602, "NEW_BRAND", 30), (202603, "NEW_BRAND", 40)])
+            self.assertEqual(store.run_query("SELECT SUM(UNITS) FROM bar_monthly")["rows"], [[70]])
+
+    def test_disabled_products_are_not_loaded_or_offered(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for product in ("TV", "BAR"):
+                folder = root / product / "Monthly"
+                folder.mkdir(parents=True)
+                write_sales(folder / "sales.xlsx", [(202601, "BRAND", 10)])
+            store = analytics.DataStore(root)
+            self.assertEqual([table.name for table in store.snapshot().tables], ["tv_monthly"])
+            with patch.object(main, "datastore", store), patch.object(main, "OpenAI") as factory:
+                ai = factory.return_value.__enter__.return_value
+                ai.chat.completions.create.return_value = plan(action="reply", reply="TVのみです。")
+                self.post([{"role": "user", "content": "販売数量"}])
+            context = ai.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+            self.assertIn("現在分析できる商品は TV のみ", context)
+            self.assertNotIn("bar_monthly", context)
+
+    def test_disabled_product_knowledge_is_not_loaded(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative, text in (("analysis_knowledge/rules.md", "COMMON_RULE"),
+                                   ("data_knowledge/TV/market.md", "TV_RULE"),
+                                   ("data_knowledge/BAR/market.md", "BAR_RULE")):
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_text(text, encoding="utf-8")
+            knowledge = analytics.load_knowledge(root)
+            self.assertIn("COMMON_RULE", knowledge)
+            self.assertIn("TV_RULE", knowledge)
+            self.assertNotIn("BAR_RULE", knowledge)
+            with patch.object(analytics, "ENABLED_PRODUCTS", ("TV", "BAR")):
+                self.assertIn("BAR_RULE", analytics.load_knowledge(root))
+
+    def test_databricks_knowledge_overrides_local_files_and_deletion_is_respected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "analysis_knowledge" / "rules.md"
+            local.parent.mkdir(parents=True)
+            local.write_text("OLD_RULE", encoding="utf-8")
+            remote = analytics.load_knowledge(root, {"analysis_knowledge/rules.md": "NEW_RULE"})
+            self.assertIn("NEW_RULE", remote)
+            self.assertNotIn("OLD_RULE", remote)
+            deleted = analytics.load_knowledge(root, {"analysis_knowledge/rules.md": None})
+            self.assertNotIn("OLD_RULE", deleted)
+
+    def test_invalid_dataset_folders_are_reported(self) -> None:
+        for parts in (("TV", "Daily"), ("OTHER", "Monthly"), ("TV",)):
+            with self.subTest(parts=parts), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory).joinpath(*parts)
+                folder.mkdir(parents=True)
+                write_sales(folder / "sales.xlsx", [(202601, "BRAND", 10)])
+                store = analytics.DataStore(Path(directory))
+                with self.assertLogs("analytics", level="ERROR"), self.assertRaises(analytics.QueryError):
+                    store.snapshot()
+                assert store.load_error is not None
+                self.assertIn("TV/Monthly", store.load_error)
+
     def test_workbook_updates_refresh_planner_summary_and_results(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sample-sales.xlsx"
@@ -314,7 +469,8 @@ class ChatTests(unittest.TestCase):
         marker = "-- 例: ブランド別 × インチ帯別の数量カーペットチャート（全期間）"
         sql = knowledge.split(marker, 1)[1].split("```", 1)[0].strip()
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "tv-market-test-data.xlsx"
+            path = Path(directory) / "TV" / "Monthly" / "tv-market-monthly-test-data.xlsx"
+            path.parent.mkdir(parents=True)
             workbook = Workbook()
             sheet = workbook.active
             assert sheet is not None
@@ -329,6 +485,393 @@ class ChatTests(unittest.TestCase):
             [row[inch_index] for row in result["rows"]],
             ["0 - 29", "55 - 59", "90 +", "100 - 109", "N/A"],
         )
+
+    def test_dataset_folder_accepts_only_one_workbook(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "TV" / "Monthly"
+            folder.mkdir(parents=True)
+            write_sales(folder / "a.xlsx", [(202601, "BRAND", 10)])
+            write_sales(folder / "b.xlsx", [(202602, "BRAND", 10)])
+            store = analytics.DataStore(Path(directory))
+            with self.assertLogs("analytics", level="ERROR"), self.assertRaises(analytics.QueryError):
+                store.snapshot()
+            self.assertIn("only one Excel", store.load_error or "")
+
+
+class FakeCursor:
+    def __init__(self, connection: "FakeDatabricks") -> None:
+        self.connection = connection
+        self.description: list[tuple[str]] = []
+        self.rows: list[tuple] = []
+
+    def __enter__(self) -> "FakeCursor":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        pass
+
+    def execute(self, sql: str, parameters: dict | None = None) -> None:
+        self.connection.executed.append(sql)
+        if "information_schema.columns" in sql:
+            self.rows = [
+                ("tv_monthly", "YEARMONTH", "int", "販売年月（YYYYMM）"),
+                ("tv_monthly", "BRAND_MAIN", "string", "主要ブランド名称"),
+                ("tv_monthly", "UNITS", "double", None),
+                ("bar_monthly", "UNITS", "double", None),
+            ]
+        elif "ai_documents" in sql:
+            self.rows = [
+                ("analysis_knowledge/gone.md", "", True),
+                ("analysis_knowledge/live.md", "# Live", False),
+            ]
+        elif "collect_set" in sql:
+            self.rows = [([202601, 202602], ["Others", "SONY"], [30.0, 70.0])]
+        elif sql.startswith("SELECT COUNT(*)"):
+            self.rows = [(4, 2, 202601, 202602, 4, 2, "Others", "SONY", 4, 4, 30.0, 70.0, 4)]
+        else:
+            self.description = [("brand",), ("units",)]
+            self.rows = [("SONY", 80.0), ("Others", 120.0)]
+
+    def fetchall(self) -> list[tuple]:
+        return self.rows
+
+    def fetchmany(self, size: int) -> list[tuple]:
+        return self.rows[:size]
+
+
+class FakeDatabricks:
+    def __init__(self) -> None:
+        self.executed: list[str] = []
+        self.options: dict = {}
+
+    def __call__(self, **options: object) -> "FakeDatabricks":
+        self.options = options
+        return self
+
+    def cursor(self) -> FakeCursor:
+        return FakeCursor(self)
+
+    def close(self) -> None:
+        pass
+
+
+class DatabricksTests(unittest.TestCase):
+    def make_store(self) -> tuple[databricks_store.DatabricksStore, FakeDatabricks]:
+        fake = FakeDatabricks()
+        store = databricks_store.DatabricksStore(
+            "https://adb-1.azuredatabricks.net/", "/sql/1.0/warehouses/x", "token", "hemk_ai_platform", "ai", connect=fake,
+        )
+        return store, fake
+
+    def test_sql_guard_allows_only_ai_views(self) -> None:
+        validate = lambda sql: databricks_store.validate_databricks_select(sql, {"tv_monthly"}, "hemk_ai_platform", "ai")
+        for sql in (
+            "WITH t AS (SELECT * FROM tv_monthly) SELECT BRAND_MAIN, SUM(UNITS) FROM t GROUP BY 1;",
+            "SELECT * FROM hemk_ai_platform.ai.tv_monthly UNION ALL SELECT * FROM ai.tv_monthly",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(validate(sql), sql.rstrip(";"))
+        for sql in (
+            "SELECT * FROM hemk_ai_platform.raw.tv_monthly",
+            "SELECT * FROM hemk_ai_platform.knowledge.ai_view_columns",
+            "SELECT * FROM read_files('/Volumes/hemk_ai_platform/raw/landing')",
+            "SELECT * FROM csv.`/Volumes/x`",
+            "SELECT ai_query('model', BRAND_MAIN) FROM tv_monthly",
+            "SELECT http_request('https://example.invalid') FROM tv_monthly",
+            "DROP VIEW tv_monthly",
+            "SELECT 1; SELECT 2",
+        ):
+            with self.subTest(sql=sql), self.assertRaises(analytics.QueryError):
+                validate(sql)
+
+    def test_views_are_profiled_with_comments_and_enabled_products_only(self) -> None:
+        store, fake = self.make_store()
+        snapshot = store.snapshot()
+        self.assertEqual([table.name for table in snapshot.tables], ["tv_monthly"])
+        table = snapshot.tables[0]
+        self.assertEqual((table.product, table.frequency, table.row_count), ("TV", "Monthly", 4))
+        self.assertEqual(fake.options["server_hostname"], "adb-1.azuredatabricks.net")
+        self.assertEqual((fake.options["catalog"], fake.options["schema"]), ("hemk_ai_platform", "ai"))
+        schema = store.schema_text(snapshot)
+        self.assertIn("データ元 hemk_ai_platform.ai.tv_monthly", schema)
+        self.assertIn("- BRAND_MAIN STRING（主要ブランド名称） 値: ['Others', 'SONY']", schema)
+        self.assertIn("テーブル tv_monthly: 202601 〜 202602（YEARMONTH） 商品 TV、データ粒度 Monthly", store.coverage_text(snapshot))
+        self.assertFalse(any("bar_monthly" in sql for sql in fake.executed))
+
+    def test_chat_reads_knowledge_documents_with_the_read_only_databricks_store(self) -> None:
+        store, fake = self.make_store()
+        self.assertEqual(store.knowledge_documents_for_prompt(), {
+            "analysis_knowledge/gone.md": None,
+            "analysis_knowledge/live.md": "# Live",
+        })
+        self.assertIn("`hemk_ai_platform`.`knowledge`.`ai_documents`", fake.executed[-1])
+
+    def test_chat_runs_generated_sql_on_databricks(self) -> None:
+        store, fake = self.make_store()
+        client = TestClient(main.app)
+        self.addCleanup(client.close)
+        sql = "SELECT BRAND_MAIN AS brand, SUM(UNITS) AS units FROM tv_monthly GROUP BY BRAND_MAIN"
+        with patch.object(main, "datastore", store), \
+                patch.object(main, "get_configuration", return_value=("https://example.invalid/openai/v1/", "k", "dep")), \
+                patch.object(main, "OpenAI") as factory:
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.side_effect = [plan(action="query", sql=sql, title="ブランド別"), reply("集計しました。")]
+            response = client.post("/api/chat", json={"messages": [{"role": "user", "content": "ブランド別の数量"}]})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["analysis"]["rows"], [["SONY", 80.0], ["Others", 120.0]])
+            self.assertIn("Databricks SQLで実行するSQL", ai.chat.completions.create.call_args_list[0].kwargs["messages"][0]["content"])
+            self.assertEqual(fake.executed[-1], sql)
+            self.assertEqual(client.get("/api/health").json()["data"]["source"], "Databricks")
+
+    def test_missing_connection_settings_are_reported(self) -> None:
+        store = databricks_store.DatabricksStore(
+            "adb-1.azuredatabricks.net", "/sql/1.0/warehouses/x", "", "hemk_ai_platform", "ai",
+        )
+        with self.assertLogs("databricks_store", level="ERROR"), self.assertRaises(analytics.QueryError) as caught:
+            store.snapshot()
+        self.assertIn("DATABRICKS_CLIENT_ID", str(caught.exception))
+
+    def test_oauth_m2m_uses_refreshable_credentials_provider(self) -> None:
+        fake = FakeDatabricks()
+        store = databricks_store.DatabricksStore(
+            "adb-1.azuredatabricks.net",
+            "/sql/1.0/warehouses/x",
+            "",
+            "hemk_ai_platform",
+            "ai",
+            connect=fake,
+            client_id="service-principal-id",
+            client_secret="service-principal-secret",
+        )
+        with patch("databricks.sdk.core.Config") as config, \
+                patch("databricks.sdk.core.oauth_service_principal", return_value="refreshable-provider") as oauth:
+            store._open()
+            self.assertNotIn("access_token", fake.options)
+            self.assertIn("credentials_provider", fake.options)
+            self.assertEqual(fake.options["credentials_provider"](), "refreshable-provider")
+            config.assert_called_once_with(
+                host="https://adb-1.azuredatabricks.net",
+                auth_type="oauth-m2m",
+                scopes=["sql:read:restricted-query"],
+                client_id="service-principal-id",
+                client_secret="service-principal-secret",
+            )
+            oauth.assert_called_once_with(config.return_value)
+
+    def test_partial_oauth_settings_do_not_fall_back_to_personal_token(self) -> None:
+        fake = FakeDatabricks()
+        store = databricks_store.DatabricksStore(
+            "adb-1.azuredatabricks.net",
+            "/sql/1.0/warehouses/x",
+            "development-token",
+            "hemk_ai_platform",
+            "ai",
+            connect=fake,
+            client_id="service-principal-id",
+        )
+        with self.assertRaises(analytics.DataSourceError) as caught:
+            store._open()
+        self.assertIn("DATABRICKS_CLIENT_SECRET", str(caught.exception))
+        self.assertFalse(fake.options)
+
+
+class DatabricksKnowledgeAdminTests(unittest.TestCase):
+    class Connection:
+        def __init__(self) -> None:
+            self.executed: list[tuple[str, dict | None]] = []
+            self.rows = [
+                ("tv_monthly", 1, "UNITS", "DOUBLE", "販売数量", True),
+                ("tv_monthly", 2, "BRAND_MAIN", "STRING", "ブランド", True),
+            ]
+
+        def cursor(self) -> "DatabricksKnowledgeAdminTests.Cursor":
+            return DatabricksKnowledgeAdminTests.Cursor(self)
+
+        def close(self) -> None:
+            pass
+
+    class Cursor:
+        def __init__(self, connection: "DatabricksKnowledgeAdminTests.Connection") -> None:
+            self.connection = connection
+            self.description: list[tuple[str]] = []
+            self.rows: list[tuple] = []
+
+        def __enter__(self) -> "DatabricksKnowledgeAdminTests.Cursor":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def execute(self, sql: str, parameters: dict | None = None) -> None:
+            self.connection.executed.append((sql, parameters))
+            if "SELECT dataset_id" in sql:
+                self.rows = self.connection.rows
+            elif "SELECT path, content, deleted" in sql:
+                self.rows = [
+                    ("analysis_knowledge/gone.md", "", True),
+                    ("analysis_knowledge/live.md", "# Live", False),
+                ]
+            else:
+                self.rows = []
+
+        def fetchall(self) -> list[tuple]:
+            return self.rows
+
+    def make_store(self) -> tuple[knowledge_admin.DatabricksKnowledgeAdmin, "DatabricksKnowledgeAdminTests.Connection"]:
+        connection = self.Connection()
+        store = knowledge_admin.DatabricksKnowledgeAdmin(
+            "adb-1.azuredatabricks.net",
+            "/sql/1.0/warehouses/x",
+            "dbw_gfkpoc_prod_jpe",
+            "knowledge",
+            "admin-id",
+            "admin-secret",
+            "123",
+            connect=lambda **_: connection,
+        )
+        return store, connection
+
+    def test_column_save_updates_only_the_existing_dataset_columns(self) -> None:
+        store, connection = self.make_store()
+        store.save_columns("tv_monthly", [
+            {"ordinal": 2, "column_name": "UNITS", "data_type": "DOUBLE", "description": "販売台数", "enabled": True},
+            {"ordinal": 1, "column_name": "BRAND_MAIN", "data_type": "STRING", "description": "ブランド名", "enabled": False},
+        ])
+        sql, parameters = connection.executed[-1]
+        self.assertIn("MERGE INTO `dbw_gfkpoc_prod_jpe`.`knowledge`.`ai_view_columns`", sql)
+        self.assertIn("WHEN MATCHED THEN UPDATE SET", sql)
+        self.assertNotIn("WHEN NOT MATCHED", sql)
+        self.assertEqual(parameters["ordinal_0"], 2)
+        self.assertEqual(parameters["description_1"], "ブランド名")
+        self.assertFalse(parameters["enabled_1"])
+
+    def test_column_save_rejects_duplicate_order_and_unknown_column(self) -> None:
+        store, _ = self.make_store()
+        invalid = [
+            {"ordinal": 1, "column_name": "UNITS", "data_type": "DOUBLE", "description": "", "enabled": True},
+            {"ordinal": 1, "column_name": "BRAND_MAIN", "data_type": "STRING", "description": "", "enabled": True},
+        ]
+        with self.assertRaisesRegex(knowledge_admin.KnowledgeAdminError, "表示順"):
+            store.save_columns("tv_monthly", invalid)
+        with self.assertRaisesRegex(knowledge_admin.KnowledgeAdminError, "Databricksと一致"):
+            store.save_columns("tv_monthly", [
+                {"ordinal": 1, "column_name": "OTHER", "data_type": "STRING", "description": "", "enabled": True},
+            ])
+
+    def test_document_paths_are_confined_to_knowledge_folders(self) -> None:
+        for path in ("analysis_knowledge/rules.md", "data_knowledge/TV/market.md", "data_knowledge/BAR/market.md"):
+            self.assertEqual(knowledge_admin.DatabricksKnowledgeAdmin.validate_document_path(path), path)
+        for path in ("../secrets.md", "data_knowledge/OTHER/a.md", "analysis_knowledge/sub/a.md", "analysis_knowledge/a.txt"):
+            with self.subTest(path=path), self.assertRaises(knowledge_admin.KnowledgeAdminError):
+                knowledge_admin.DatabricksKnowledgeAdmin.validate_document_path(path)
+
+    def test_prompt_documents_include_tombstones_and_active_text(self) -> None:
+        store, _ = self.make_store()
+        self.assertEqual(store.documents_for_prompt(), {
+            "analysis_knowledge/gone.md": None,
+            "analysis_knowledge/live.md": "# Live",
+        })
+
+    def test_document_save_and_delete_are_parameterized_and_keep_delete_tombstones(self) -> None:
+        store, connection = self.make_store()
+        store.save_document("analysis_knowledge/rules.md", "quoted ' text")
+        save_sql, save_parameters = connection.executed[-1]
+        self.assertIn("WHEN NOT MATCHED THEN INSERT", save_sql)
+        self.assertIn("target.deleted = false", save_sql)
+        self.assertEqual(save_parameters, {"path": "analysis_knowledge/rules.md", "content": "quoted ' text"})
+        store.delete_document("analysis_knowledge/rules.md")
+        delete_sql, delete_parameters = connection.executed[-1]
+        self.assertIn("target.deleted = true", delete_sql)
+        self.assertIn("WHEN NOT MATCHED THEN INSERT", delete_sql)
+        self.assertEqual(delete_parameters, {"path": "analysis_knowledge/rules.md"})
+
+    def test_job_run_returns_databricks_run_id(self) -> None:
+        store, _ = self.make_store()
+        with patch("databricks.sdk.WorkspaceClient") as factory:
+            factory.return_value.jobs.run_now.return_value.response.run_id = 12345
+            self.assertEqual(store.run_job(), 12345)
+            factory.assert_called_once_with(
+                host="https://adb-1.azuredatabricks.net",
+                client_id="admin-id",
+                client_secret="admin-secret",
+                auth_type="oauth-m2m",
+                scopes=["jobs"],
+            )
+            factory.return_value.jobs.run_now.assert_called_once_with(
+                job_id=123, job_parameters={"dataset_id": "tv_monthly"},
+            )
+
+    def test_job_run_passes_weekly_dataset(self) -> None:
+        store, _ = self.make_store()
+        with patch("databricks.sdk.WorkspaceClient") as factory:
+            factory.return_value.jobs.run_now.return_value.response.run_id = 12345
+            self.assertEqual(store.run_job("tv_weekly"), 12345)
+            factory.return_value.jobs.run_now.assert_called_once_with(
+                job_id=123, job_parameters={"dataset_id": "tv_weekly"},
+            )
+
+    def test_job_run_rejects_unsupported_dataset(self) -> None:
+        store, _ = self.make_store()
+        with patch("databricks.sdk.WorkspaceClient") as factory:
+            with self.assertRaisesRegex(knowledge_admin.KnowledgeAdminError, "データセット"):
+                store.run_job("bar_weekly")
+            factory.assert_not_called()
+
+    def test_job_run_requires_a_configured_job_id(self) -> None:
+        store, _ = self.make_store()
+        store.job_id = ""
+        with patch("databricks.sdk.WorkspaceClient") as factory:
+            with self.assertRaisesRegex(knowledge_admin.KnowledgeAdminError, "JobのID"):
+                store.run_job()
+            factory.assert_not_called()
+
+
+class KnowledgeAdminApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = TestClient(main.app)
+        self.addCleanup(self.client.close)
+
+    def test_admin_api_is_off_by_default(self) -> None:
+        with patch.dict(os.environ, {"KNOWLEDGE_ADMIN_ENABLED": "false"}):
+            self.assertEqual(self.client.get("/api/admin/knowledge").status_code, 404)
+
+    def test_admin_api_saves_column_settings(self) -> None:
+        fake = SimpleNamespace(is_configured=True, save_columns=lambda dataset, columns: setattr(fake, "saved", (dataset, columns)))
+        with patch.dict(os.environ, {"KNOWLEDGE_ADMIN_ENABLED": "true"}), patch.object(main, "knowledge_admin", fake):
+            response = self.client.put("/api/admin/knowledge/columns", json={
+                "dataset_id": "tv_monthly",
+                "columns": [{
+                    "ordinal": 1,
+                    "column_name": "UNITS",
+                    "data_type": "DOUBLE",
+                    "description": "販売台数",
+                    "enabled": True,
+                }],
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(fake.saved[0], "tv_monthly")
+        self.assertEqual(fake.saved[1][0]["description"], "販売台数")
+
+    def test_admin_api_requires_databricks_admin_credentials(self) -> None:
+        fake = SimpleNamespace(is_configured=False)
+        with patch.dict(os.environ, {"KNOWLEDGE_ADMIN_ENABLED": "true"}), patch.object(main, "knowledge_admin", fake):
+            response = self.client.put("/api/admin/knowledge/documents", json={"path": "analysis_knowledge/a.md", "content": "rule"})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("サービスプリンシパル", response.json()["detail"])
+
+
+class KnowledgeAdminApplyTests(unittest.TestCase):
+    def test_apply_defaults_to_monthly_and_accepts_weekly(self) -> None:
+        calls = []
+        fake = SimpleNamespace(is_configured=True, run_job=lambda dataset: calls.append(dataset) or 123)
+        with patch.dict(os.environ, {"KNOWLEDGE_ADMIN_ENABLED": "true"}), patch.object(main, "knowledge_admin", fake):
+            self.assertEqual(main.apply_admin_knowledge(), {"run_id": 123})
+            self.assertEqual(main.apply_admin_knowledge(main.AdminApplyRequest(dataset_id="tv_weekly")), {"run_id": 123})
+        self.assertEqual(calls, ["tv_monthly", "tv_weekly"])
+
+    def test_apply_request_rejects_unknown_dataset(self) -> None:
+        with self.assertRaises(ValidationError):
+            main.AdminApplyRequest.model_validate({"dataset_id": "unknown"})
 
 
 if __name__ == "__main__":

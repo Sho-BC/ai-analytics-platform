@@ -1,5 +1,17 @@
 # 市場規模・シェア分析のルール
 
+## 商品・データ粒度の選択
+
+- 実データのスキーマに示すデータ粒度（Monthly / Weekly）を使って、質問に合うテーブルを選ぶ。
+- 月次・月別・先月・前年同月比・MoMは原則Monthly、週次・週別・先週・前年同週比・WoWはWeekly。
+  期間の指定と粒度は区別し、「先月の週別推移」はWeeklyを選んで先月の範囲を指定する。
+- 追加質問では直前の分析の対象・粒度を引き継ぐ。今回の明示的な指定が優先する。
+- 「推移」「最新」「直近」「YoY」だけでは月次・週次を決められない。質問・会話履歴から判断できなければ、不足する条件だけを聞き返す。Monthlyを自動の既定にはしない。
+- 指定された商品・粒度が未登録なら、その旨と利用可能なデータを説明する。別の商品・粒度で勝手に代用しない。
+- MonthlyとWeeklyは同じ販売実績を月単位・週単位で持つため、合算すると二重計上になる。UNIONして合算しない。
+- Weeklyは収録している国がMonthlyより少ない。Weeklyの全体・地域合計はMonthlyの全体と一致しない点に注意する。
+- 以下のSQL例はTVのMonthlyテーブル用。Weeklyでは期間の列を YEARWEEK / WEEK に置き換える。
+
 ## 指標
 
 - 販売数量・台数・ユニット・数量ベース → `UNITS`
@@ -21,7 +33,7 @@ SELECT
   BRAND_MAIN AS brand,
   SUM(UNITS) AS units,
   100.0 * SUM(UNITS) / SUM(SUM(UNITS)) OVER (PARTITION BY YEARMONTH) AS share_pct
-FROM tv_market_test_data
+FROM tv_monthly
 GROUP BY YEARMONTH, YEAR, MONTH_NUMBER, BRAND_MAIN
 ORDER BY YEARMONTH, share_pct DESC
 ```
@@ -30,9 +42,12 @@ ORDER BY YEARMONTH, share_pct DESC
 
 - 暦年の指定 → `YEAR`。
 - 年度・FYの指定 → `FY_YEAR`。年度別の四半期は `YEARQUARTER`。
-- 「月別」「推移」 → YEARMONTH 単位。表示ラベルは `printf('%d-%02d', YEAR, MONTH_NUMBER)`、並び順は YEARMONTH。
-- 「直近」「最新月」 → データの最新月（最大の YEARMONTH）。
-- 期間の指定がない場合は実データの全収録期間を使い、回答で期間を明記する。開始月から終了月まで連続しているとは限らない。
+- Monthlyを選んだ場合の「月別」「推移」 → YEARMONTH 単位。表示ラベルは `printf('%d-%02d', YEAR, MONTH_NUMBER)`、並び順は YEARMONTH。
+- Weeklyを選んだ場合の「週別」「推移」 → YEARWEEK 単位。表示ラベルは `printf('%d-W%02d', YEAR, WEEK)`、並び順は YEARWEEK。
+- 「最新月」 → Monthlyの最新月（最大の YEARMONTH）。「最新週」 → Weeklyの最大の YEARWEEK。
+- 「先月の週別推移」などWeeklyで月を指定された場合は、Weeklyの `YEARMONTH` で絞り込む（各週は1つの月に属する）。
+- Weeklyに週の日付・開始曜日はない。週の日付を推測せず、週番号と属する年月で示す。
+- 対象と粒度が決まった後で期間の指定がない場合は、そのデータセットの全収録期間を使い、回答で期間と粒度を明記する。開始から終了まで連続しているとは限らない。
 - 年・年度を比較する場合は、同じ条件で実際に存在する月を確認し、共通する暦月（年度比較では年度内の同じ月）にそろえて比較する。そろえたことを回答で明記し、ユーザーが期間を明示した場合はその指定を優先する。
 
 ## 市場成長率（YoY・MoMなど）
@@ -45,7 +60,10 @@ ORDER BY YEARMONTH, share_pct DESC
   - 年度・累計（YTD）の比較は、前年も同じ月数・同じ暦月にそろえる。
 - 成長率(%) = (当期 − 比較期) ÷ 比較期 × 100。比較期の値が0または存在しない場合は算出せず、その旨を回答する。
 - 比較期はデータの存在する月から機械的に1行前を取るのではなく、YEARMONTH から実際の前年同月・前月を特定して結合する（欠けている月を飛ばして比較しない）。
-- WoW（前週比）などデータの粒度より細かい比較は、データが月次のため算出できないと回答する。
+- WoW（前週比）はWeeklyで計算する。Weeklyが未登録なら算出できないことを伝え、Monthlyで代用しない。
+- WeeklyのYoY（前年同週比）は同じ週番号の前年（`YEARWEEK - 100`）と比較する。
+- WeeklyのWoWの前週は同じ年の `WEEK - 1`。第1週の前週は前年の最終週（前年の最大の WEEK）。
+- 比較する週がデータに存在しない場合（前年の第53週がないなど）は算出せず、別の週で代用しない。
 - 指標（数量・金額）の指定がなければ、「指標」の既定どおり数量（UNITS）の成長率とし、数量ベースであることを回答で明記する。
 - 「金額」「売上」などで金額の成長率を求められた場合は VALUE_IN_LC を使う。米ドル・円・ユーロ建ての指定があればその通貨の VALUE 列を使う。
 - シェアの変化は成長率(%)ではなく、パーセントポイント（pt）の差で表す。
@@ -55,7 +73,7 @@ ORDER BY YEARMONTH, share_pct DESC
 -- 例: 月別の数量YoY（前年同月比）
 WITH monthly AS (
   SELECT YEARMONTH, YEAR, MONTH_NUMBER, SUM(UNITS) AS units
-  FROM tv_market_test_data
+  FROM tv_monthly
   GROUP BY YEARMONTH, YEAR, MONTH_NUMBER
 )
 SELECT
@@ -102,7 +120,7 @@ MoM の場合、前月は `make_date(YEAR, MONTH_NUMBER, 1) - INTERVAL 1 MONTH` 
 -- 例: ブランド別 × インチ帯別の数量カーペットチャート（全期間）
 WITH base AS (
   SELECT BRAND_MAIN AS brand, INCH_GROUP_BPT_FY18 AS inch_group, SUM(UNITS) AS units
-  FROM tv_market_test_data
+  FROM tv_monthly
   GROUP BY BRAND_MAIN, INCH_GROUP_BPT_FY18
 )
 SELECT

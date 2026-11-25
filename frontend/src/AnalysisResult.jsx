@@ -143,32 +143,62 @@ function buildMarimekko(columns, rows, chart) {
   return { bars, overall, series: seriesNames.map((name) => ({ name, color: colors.get(name) })) };
 }
 
-function MarimekkoChart({ analysis }) {
-  const { columns, rows, chart } = analysis;
-  const wrapRef = useRef(null);
-  const [width, setWidth] = useState(720);
+const marimekkoLayout = {
+  margin: { top: 8, right: 4, left: 40 },
+  plotHeight: 300,
+  bandGap: 10,
+  bandHeight: 40,
+  overallWidth: 52,
+  overallGap: 18,
+  minBarWidth: 88,
+};
+const zoomLevels = [0.1, 0.15, 0.2, 0.25, 0.33, 0.5, 0.67, 0.75, 1, 1.25, 1.5, 1.75, 2];
+
+function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, onExpand }) {
+  const frameRef = useRef(null);
+  const scrollRef = useRef(null);
+  const [availableWidth, setAvailableWidth] = useState(720);
+  const [availableHeight, setAvailableHeight] = useState(360);
+  const [zoom, setZoom] = useState(1);
+  const [fitToView, setFitToView] = useState(false);
   const [hover, setHover] = useState(null);
-  const { bars, overall, series } = useMemo(() => buildMarimekko(columns, rows, chart), [columns, rows, chart]);
 
   useEffect(() => {
-    const element = wrapRef.current;
-    const observer = new ResizeObserver(([entry]) => setWidth(Math.max(320, Math.floor(entry.contentRect.width))));
+    const element = scrollRef.current;
+    const observer = new ResizeObserver(([entry]) => {
+      setAvailableWidth(Math.max(1, Math.floor(entry.contentRect.width)));
+      setAvailableHeight(Math.max(1, Math.floor(entry.contentRect.height)));
+    });
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
 
-  const margin = { top: 8, right: 4, left: 40 };
-  const plotHeight = 300;
-  const bandGap = 10;
-  const bandHeight = 40;
-  const overallWidth = 52;
-  const overallGap = 18;
-  const height = margin.top + plotHeight + bandGap + bandHeight + 4;
-  const plotWidth = width - margin.left - margin.right - overallWidth - overallGap;
+  const { margin, plotHeight, bandGap, bandHeight, overallWidth, overallGap, minBarWidth } = marimekkoLayout;
   const percent = (value) => `${(value * 100).toFixed(1)}%`;
+  const labelWidth = (text) => Array.from(text).length * 11 + 12;
+  const minPlotWidth = Math.max(bars.length * minBarWidth, ...bars.map((bar) => labelWidth(`${bar.name} ${percent(bar.share)}`)));
+  const width = Math.max(availableWidth, margin.left + margin.right + overallWidth + overallGap + minPlotWidth);
+  const plotWidth = width - margin.left - margin.right - overallWidth - overallGap;
+  const overallX = plotWidth + overallGap;
+  const bandY = plotHeight + bandGap;
+  const labelRows = [];
+  const outsideLabels = bars.flatMap((bar) => {
+    const barWidth = bar.share * plotWidth;
+    if (barWidth >= Math.max(48, labelWidth(bar.name))) return [];
+    const text = `${bar.name} ${percent(bar.share)}`;
+    const textWidth = labelWidth(text);
+    const center = (bar.start + bar.share / 2) * plotWidth;
+    const left = Math.max(0, Math.min(center - textWidth / 2, plotWidth - textWidth));
+    let row = labelRows.findIndex((right) => left >= right + 8);
+    if (row === -1) row = labelRows.length;
+    labelRows[row] = left + textWidth;
+    return [{ bar, text, textWidth, center, left, row }];
+  });
+  const height = margin.top + bandY + bandHeight + (labelRows.length ? 10 + labelRows.length * 22 : 4);
+  const scale = fitToView ? Math.min(1, availableWidth / width, availableHeight / height) : zoom;
 
   function track(event, bar, segment) {
-    const bounds = wrapRef.current.getBoundingClientRect();
+    const bounds = frameRef.current.getBoundingClientRect();
     setHover({ bar, segment, x: event.clientX - bounds.left, y: event.clientY - bounds.top });
   }
 
@@ -200,61 +230,123 @@ function MarimekkoChart({ analysis }) {
     });
   }
 
-  const overallX = plotWidth + overallGap;
-  const bandY = plotHeight + bandGap;
+  function changeZoom(direction) {
+    setFitToView(false);
+    const next = direction < 0
+      ? [...zoomLevels].reverse().find((level) => level < scale - 0.0001) ?? Math.max(0.05, scale * 0.75)
+      : zoomLevels.find((level) => level > scale + 0.0001) ?? zoomLevels.at(-1);
+    setZoom(next);
+  }
+
+  function showWholeChart() {
+    setZoom(Math.min(1, availableWidth / width, availableHeight / height));
+    setFitToView(true);
+    setHover(null);
+    if (scrollRef.current) {
+      scrollRef.current.scrollLeft = 0;
+      scrollRef.current.scrollTop = 0;
+    }
+  }
 
   return (
-    <div className="marimekko" ref={wrapRef} onMouseLeave={() => setHover(null)}>
-      <ul className="marimekko-legend">
-        {series.map((item) => (
-          <li key={item.name}><i style={{ background: item.color }} />{item.name}</li>
-        ))}
-      </ul>
-      <svg width={width} height={height} role="img" aria-label={`${analysis.title}のマリメッコチャート`}>
-        <g transform={`translate(${margin.left},${margin.top})`}>
-          {[0, 0.25, 0.5, 0.75, 1].map((tick) => (
-            <g key={tick} transform={`translate(0,${plotHeight * (1 - tick)})`}>
-              <line x2={plotWidth} stroke="#eceef2" />
-              <text x={-8} dy="0.32em" textAnchor="end" fontSize="11" fill="#5f6470">{tick * 100}%</text>
-            </g>
+    <div
+      className={`marimekko ${expanded ? "marimekko-expanded" : ""}`}
+      ref={frameRef}
+      onMouseLeave={() => setHover(null)}
+    >
+      <div className="marimekko-toolbar">
+        <ul className="marimekko-legend">
+          {series.map((item) => (
+            <li key={item.name}><i style={{ background: item.color }} />{item.name}</li>
           ))}
-          {bars.map((bar) => {
-            const x = bar.start * plotWidth;
-            const barWidth = bar.share * plotWidth;
-            const fullLabel = barWidth >= Math.max(40, bar.name.length * 6.6 + 8);
-            const bandHover = { name: "", value: bar.total, share: bar.share, band: true };
-            return (
-              <g key={bar.name}>
-                {renderStack(bar, x, barWidth)}
-                <rect
-                  x={x}
-                  y={bandY}
-                  width={barWidth}
-                  height={bandHeight}
-                  fill={bar.bandColor}
-                  stroke="#fff"
-                  strokeWidth="1"
-                  onMouseMove={(event) => track(event, bar, bandHover)}
-                />
-                {fullLabel ? (
-                  <text x={x + barWidth / 2} y={bandY + 16} textAnchor="middle" fontSize="11" fill="#fff" pointerEvents="none">
-                    {bar.name}
-                    <tspan x={x + barWidth / 2} dy="14">{percent(bar.share)}</tspan>
-                  </text>
-                ) : barWidth >= 12 && (
-                  <text x={x + barWidth / 2} y={bandY + bandHeight / 2} dy="0.35em" textAnchor="middle" fontSize="11" fill="#fff" pointerEvents="none">…</text>
-                )}
+        </ul>
+        <div className="marimekko-controls" aria-label="グラフの表示倍率">
+          <button type="button" className={`marimekko-fit ${fitToView ? "active" : ""}`} aria-pressed={fitToView} onClick={showWholeChart}>
+            全体を表示
+          </button>
+          <button type="button" aria-label="グラフを縮小" disabled={scale <= 0.05} onClick={() => changeZoom(-1)}>−</button>
+          <span className="marimekko-zoom-value" aria-live="polite">{Math.round(scale * 100)}%</span>
+          <button type="button" aria-label="グラフを拡大" disabled={scale >= 2} onClick={() => changeZoom(1)}>＋</button>
+          {!expanded && <button type="button" className="marimekko-expand" onClick={onExpand}>拡大して見る</button>}
+        </div>
+      </div>
+      <div
+        className="marimekko-scroll"
+        ref={scrollRef}
+        tabIndex={0}
+        role="region"
+        aria-label="カーペットチャート。左右・上下にスクロールできます。"
+        onScroll={() => setHover(null)}
+      >
+        <svg
+          width={width * scale}
+          height={height * scale}
+          viewBox={`0 0 ${width} ${height}`}
+          role="img"
+          aria-label={`${analysis.title}のマリメッコチャート`}
+        >
+          <g transform={`translate(${margin.left},${margin.top})`}>
+            {[0, 0.25, 0.5, 0.75, 1].map((tick) => (
+              <g key={tick} transform={`translate(0,${plotHeight * (1 - tick)})`}>
+                <line x2={plotWidth} stroke="#eceef2" />
+                <text x={-8} dy="0.32em" textAnchor="end" fontSize="11" fill="#5f6470">{tick * 100}%</text>
               </g>
-            );
-          })}
-          <g>
-            {renderStack(overall, overallX, overallWidth)}
-            <text x={overallX + overallWidth / 2} y={bandY + bandHeight / 2} dy="0.35em" textAnchor="middle" fontSize="11" fontWeight="600" fill="#3c4d6e">全体</text>
+            ))}
+            {bars.map((bar) => {
+              const x = bar.start * plotWidth;
+              const barWidth = bar.share * plotWidth;
+              const fullLabel = barWidth >= Math.max(48, labelWidth(bar.name));
+              const bandHover = { name: "", value: bar.total, share: bar.share, band: true };
+              return (
+                <g key={bar.name}>
+                  {renderStack(bar, x, barWidth)}
+                  <rect
+                    x={x}
+                    y={bandY}
+                    width={barWidth}
+                    height={bandHeight}
+                    fill={bar.bandColor}
+                    stroke="#fff"
+                    strokeWidth="1"
+                    onMouseMove={(event) => track(event, bar, bandHover)}
+                  />
+                  {fullLabel ? (
+                    <text x={x + barWidth / 2} y={bandY + 16} textAnchor="middle" fontSize="11" fill="#fff" pointerEvents="none">
+                      {bar.name}
+                      <tspan x={x + barWidth / 2} dy="14">{percent(bar.share)}</tspan>
+                    </text>
+                  ) : null}
+                </g>
+              );
+            })}
+            {outsideLabels.map(({ bar, center, left, textWidth, row }) => {
+              const labelY = bandY + bandHeight + 18 + row * 22;
+              return (
+                <path key={bar.name} d={`M ${center} ${bandY + bandHeight} V ${labelY - 14} H ${left + textWidth / 2}`} fill="none" stroke={bar.bandColor} strokeWidth="1" />
+              );
+            })}
+            {outsideLabels.map(({ bar, text, textWidth, left, row }) => {
+              const labelY = bandY + bandHeight + 18 + row * 22;
+              return (
+                <g key={bar.name}>
+                  <rect x={left} y={labelY - 12} width={textWidth} height="16" fill="#fff" />
+                  <text x={left + 6} y={labelY} fontSize="11" fill="#3c4d6e">{text}</text>
+                </g>
+              );
+            })}
+            <g>
+              {renderStack(overall, overallX, overallWidth)}
+              <text x={overallX + overallWidth / 2} y={bandY + bandHeight / 2} dy="0.35em" textAnchor="middle" fontSize="11" fontWeight="600" fill="#3c4d6e">全体</text>
+            </g>
           </g>
-        </g>
-      </svg>
+        </svg>
+      </div>
+      <div className="marimekko-footer">
+        <span>スクロールで詳細表示 ／ 狭い区分の名前は列の下に表示</span>
+        <span className="chart-caption">列の幅 = 全体に占めるシェア ／ 列内の高さ = 列内の構成比 ／ 右端 = 全体の構成比</span>
+      </div>
       {hover && (
-        <div className="marimekko-tooltip" style={{ left: Math.min(hover.x + 14, width - 220), top: Math.max(0, hover.y - 70) }}>
+        <div className="marimekko-tooltip" style={{ left: Math.min(hover.x + 14, frameRef.current.clientWidth - 220), top: Math.max(0, hover.y - 70) }}>
           {hover.segment.band ? (
             <>
               <strong>{hover.bar.name}</strong>
@@ -271,14 +363,134 @@ function MarimekkoChart({ analysis }) {
           )}
         </div>
       )}
-      <p className="chart-caption">列の幅 = 全体に占めるシェア ／ 列内の高さ = 列内の構成比 ／ 右端 = 全体の構成比</p>
     </div>
+  );
+}
+
+function MarimekkoChart({ analysis }) {
+  const { columns, rows, chart } = analysis;
+  const dialogRef = useRef(null);
+  const { bars, overall, series } = useMemo(() => buildMarimekko(columns, rows, chart), [columns, rows, chart]);
+
+  return (
+    <>
+      <MarimekkoViewport
+        analysis={analysis}
+        bars={bars}
+        overall={overall}
+        series={series}
+        onExpand={() => dialogRef.current?.showModal()}
+      />
+      <dialog className="chart-dialog" ref={dialogRef} aria-label={`${analysis.title}の拡大表示`}>
+        <div className="chart-dialog-header">
+          <h2>{analysis.title}</h2>
+          <button type="button" className="marimekko-expand" onClick={() => dialogRef.current?.close()}>閉じる</button>
+        </div>
+        <MarimekkoViewport analysis={analysis} bars={bars} overall={overall} series={series} expanded />
+      </dialog>
+    </>
   );
 }
 
 function ChartView({ analysis }) {
   if (analysis.chart.type === "marimekko") return <MarimekkoChart analysis={analysis} />;
   return <RechartsView analysis={analysis} />;
+}
+
+function RechartsViewport({ data, renderChart, axisCategories = true, expanded = false, onExpand }) {
+  const scrollRef = useRef(null);
+  const [availableWidth, setAvailableWidth] = useState(720);
+  const [availableHeight, setAvailableHeight] = useState(380);
+  const [zoom, setZoom] = useState(1);
+  const [fitToView, setFitToView] = useState(false);
+
+  useEffect(() => {
+    const element = scrollRef.current;
+    const observer = new ResizeObserver(([entry]) => {
+      setAvailableWidth(Math.max(1, Math.floor(entry.contentRect.width)));
+      setAvailableHeight(Math.max(1, Math.floor(entry.contentRect.height)));
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  const chartWidth = axisCategories
+    ? Math.max(availableWidth, 72 + data.reduce((width, point) => width + Math.max(80, Math.min(200, String(point.x).length * 8 + 32)), 0))
+    : availableWidth;
+  const legendRows = Math.ceil(data.length / Math.max(1, Math.floor(availableWidth / 112)));
+  const chartHeight = axisCategories ? 380 : Math.max(380, Math.min(900, 300 + legendRows * 22));
+  const scale = fitToView ? Math.min(1, availableWidth / chartWidth, availableHeight / chartHeight) : zoom;
+
+  function changeZoom(direction) {
+    setFitToView(false);
+    const next = direction < 0
+      ? [...zoomLevels].reverse().find((level) => level < scale - 0.0001) ?? Math.max(0.05, scale * 0.75)
+      : zoomLevels.find((level) => level > scale + 0.0001) ?? zoomLevels.at(-1);
+    setZoom(next);
+  }
+
+  function showWholeChart() {
+    setZoom(Math.min(1, availableWidth / chartWidth, availableHeight / chartHeight));
+    setFitToView(true);
+    if (scrollRef.current) {
+      scrollRef.current.scrollLeft = 0;
+      scrollRef.current.scrollTop = 0;
+    }
+  }
+
+  return (
+    <div className={`chart-viewport ${expanded ? "chart-viewport-expanded" : ""}`}>
+      <div className="chart-viewport-toolbar">
+        <div className="marimekko-controls" aria-label="グラフの表示倍率">
+          <button type="button" className={`marimekko-fit ${fitToView ? "active" : ""}`} aria-pressed={fitToView} onClick={showWholeChart}>
+            全体を表示
+          </button>
+          <button type="button" aria-label="グラフを縮小" disabled={scale <= 0.05} onClick={() => changeZoom(-1)}>−</button>
+          <span className="marimekko-zoom-value" aria-live="polite">{Math.round(scale * 100)}%</span>
+          <button type="button" aria-label="グラフを拡大" disabled={scale >= 2} onClick={() => changeZoom(1)}>＋</button>
+          {!expanded && <button type="button" className="marimekko-expand" onClick={onExpand}>拡大して見る</button>}
+        </div>
+      </div>
+      <div
+        className="chart-viewport-scroll"
+        ref={scrollRef}
+        tabIndex={0}
+        role="region"
+        aria-label="グラフ。左右・上下にスクロールできます。"
+      >
+        <div className="chart-viewport-canvas" style={{ width: chartWidth * scale, height: chartHeight * scale }}>
+          <div
+            className="chart-viewport-content"
+            style={{ width: chartWidth, height: chartHeight, transform: `scale(${scale})` }}
+          >
+            {renderChart(chartWidth, chartHeight)}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function RechartsViewportDialog({ analysis, data, renderChart, axisCategories = true }) {
+  const dialogRef = useRef(null);
+
+  return (
+    <>
+      <RechartsViewport
+        data={data}
+        renderChart={renderChart}
+        axisCategories={axisCategories}
+        onExpand={() => dialogRef.current?.showModal()}
+      />
+      <dialog className="chart-dialog" ref={dialogRef} aria-label={`${analysis.title}の拡大表示`}>
+        <div className="chart-dialog-header">
+          <h2>{analysis.title}</h2>
+          <button type="button" className="marimekko-expand" onClick={() => dialogRef.current?.close()}>閉じる</button>
+        </div>
+        <RechartsViewport data={data} renderChart={renderChart} axisCategories={axisCategories} expanded />
+      </dialog>
+    </>
+  );
 }
 
 function RechartsView({ analysis }) {
@@ -299,23 +511,6 @@ function RechartsView({ analysis }) {
   const legend = <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: 12, paddingTop: 8 }} />;
   const axisProps = { tick: { fontSize: 11, fill: "#5f6470" }, tickLine: false, axisLine: { stroke: "#d9dce3" } };
 
-  if (chart.type === "pie" || chart.type === "donut") {
-    const slices = data.map((point, index) => ({ name: point.x, value: point.s0, color: palette[index % palette.length] }));
-    return (
-      <ResponsiveContainer width="100%" height={340}>
-        <PieChart>
-          <Pie data={slices} dataKey="value" nameKey="name" innerRadius={chart.type === "donut" ? 60 : 0} outerRadius={120} paddingAngle={1} isAnimationActive={false}>
-            {slices.map((slice) => (
-              <Cell key={slice.name} fill={trailingLabels.has(slice.name.toLowerCase()) ? otherColor : slice.color} />
-            ))}
-          </Pie>
-          {tooltip}
-          {legend}
-        </PieChart>
-      </ResponsiveContainer>
-    );
-  }
-
   const percentStack = chart.type === "stacked_bar_100";
   const stacked = percentStack || chart.type === "stacked_bar";
   const yTick = percentStack
@@ -326,36 +521,72 @@ function RechartsView({ analysis }) {
   const grid = <CartesianGrid stroke="#eceef2" vertical={false} />;
   const showLegend = series.length > 1 || chart.series;
 
-  if (chart.type === "line") {
-    return (
-      <ResponsiveContainer width="100%" height={360}>
-        <LineChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
-          {grid}{xAxis}{yAxis}{tooltip}{showLegend && legend}
-          {series.map((item) => (
-            <Line key={item.key} dataKey={item.key} name={item.name} stroke={item.color} strokeWidth={2} dot={false} isAnimationActive={false} />
-          ))}
-        </LineChart>
-      </ResponsiveContainer>
-    );
+  if (chart.type === "pie" || chart.type === "donut") {
+    const slices = data.map((point, index) => ({ name: point.x, value: point.s0, color: palette[index % palette.length] }));
+    return <RechartsViewportDialog
+      analysis={analysis}
+      data={data}
+      axisCategories={false}
+      renderChart={(width, height) => {
+        const outerRadius = Math.min(160, width * 0.32, height * 0.32);
+        return (
+          <ResponsiveContainer width={width} height={height}>
+            <PieChart>
+              <Pie data={slices} dataKey="value" nameKey="name" innerRadius={chart.type === "donut" ? outerRadius * 0.5 : 0} outerRadius={outerRadius} paddingAngle={1} isAnimationActive={false}>
+                {slices.map((slice) => (
+                  <Cell key={slice.name} fill={trailingLabels.has(slice.name.toLowerCase()) ? otherColor : slice.color} />
+                ))}
+              </Pie>
+              {tooltip}
+              {legend}
+            </PieChart>
+          </ResponsiveContainer>
+        );
+      }}
+    />;
   }
 
+  if (chart.type === "line") {
+    return (
+      <RechartsViewportDialog
+        analysis={analysis}
+        data={data}
+        renderChart={(width, height) => (
+          <ResponsiveContainer width={width} height={height}>
+            <LineChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
+              {grid}{xAxis}{yAxis}{tooltip}{showLegend && legend}
+              {series.map((item) => (
+                <Line key={item.key} dataKey={item.key} name={item.name} stroke={item.color} strokeWidth={2} dot={false} isAnimationActive={false} />
+              ))}
+            </LineChart>
+          </ResponsiveContainer>
+        )}
+      />
+    );
+  }
   return (
-    <ResponsiveContainer width="100%" height={380}>
-      <BarChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 0 }} stackOffset={percentStack ? "expand" : undefined}>
-        {grid}{xAxis}{yAxis}{tooltip}{showLegend && legend}
-        {series.map((item) => (
-          <Bar
-            key={item.key}
-            dataKey={item.key}
-            name={item.name}
-            fill={item.color}
-            stackId={stacked ? "stack" : undefined}
-            maxBarSize={48}
-            isAnimationActive={false}
-          />
-        ))}
-      </BarChart>
-    </ResponsiveContainer>
+    <RechartsViewportDialog
+      analysis={analysis}
+      data={data}
+      renderChart={(width, height) => (
+        <ResponsiveContainer width={width} height={height}>
+          <BarChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 0 }} stackOffset={percentStack ? "expand" : undefined}>
+            {grid}{xAxis}{yAxis}{tooltip}{showLegend && legend}
+            {series.map((item) => (
+              <Bar
+                key={item.key}
+                dataKey={item.key}
+                name={item.name}
+                fill={item.color}
+                stackId={stacked ? "stack" : undefined}
+                maxBarSize={48}
+                isAnimationActive={false}
+              />
+            ))}
+          </BarChart>
+        </ResponsiveContainer>
+      )}
+    />
   );
 }
 

@@ -22,10 +22,18 @@ QUERY_TIMEOUT_SECONDS = 20.0
 MAX_DISTINCT_VALUES = 40
 MAX_KNOWLEDGE_CHARS = 60000
 IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+PRODUCTS = ("TV", "BAR")
+FREQUENCIES = ("Monthly", "Weekly")
+# Products whose folders are loaded and offered to the AI. BAR stays disabled until its data is ready.
+ENABLED_PRODUCTS = ("TV",)
 
 
 class QueryError(Exception):
     pass
+
+
+class DataSourceError(Exception):
+    """The data source could not be reached (connection or authentication), as opposed to a SQL error."""
 
 
 @dataclass
@@ -34,6 +42,8 @@ class TableInfo:
     source: str
     row_count: int
     columns: list[dict[str, Any]] = field(default_factory=list)
+    product: str | None = None
+    frequency: str | None = None
 
 
 @dataclass(frozen=True)
@@ -43,10 +53,59 @@ class DataSnapshot:
 
 
 def table_name_for(path: Path) -> str:
-    name = re.sub(r"[^0-9A-Za-z_]+", "_", path.stem).strip("_").lower()
+    name = re.sub(r"[^0-9A-Za-z_]+", "_", path.with_suffix("").as_posix()).strip("_").lower()
     if not name or name[0].isdigit():
         name = f"t_{name}"
     return name
+
+
+def dataset_table_name(product: str, frequency: str) -> str:
+    """Same naming as the Databricks AI views (e.g. TV/Monthly -> tv_monthly)."""
+    return f"{product}_{frequency}".lower()
+
+
+def dataset_of(name: str) -> tuple[str, str] | None:
+    for product in PRODUCTS:
+        for frequency in FREQUENCIES:
+            if name.lower() == dataset_table_name(product, frequency):
+                return product, frequency
+    return None
+
+
+def describe_schema(tables: tuple[TableInfo, ...] | list[TableInfo]) -> str:
+    lines: list[str] = []
+    for table in tables:
+        lines.append(
+            f"テーブル {table.name}（データ元 {table.source}、{table.row_count}行、"
+            f"商品 {table.product or '未定義'}、データ粒度 {table.frequency or '未定義'}）"
+        )
+        for column in table.columns:
+            detail = f"- {column['name']} {column['type']}"
+            if column.get("comment"):
+                detail += f"（{column['comment']}）"
+            if "values" in column:
+                detail += f" 値: {column['values']}"
+            elif "distinct" in column:
+                detail += f" 範囲: {column.get('min')} 〜 {column.get('max')}（{column['distinct']}種類、値の一覧は省略）"
+            lines.append(detail)
+    return "\n".join(lines) if lines else "（データが登録されていません）"
+
+
+def describe_coverage(tables: tuple[TableInfo, ...] | list[TableInfo]) -> str:
+    """Report observed month and week key ranges without assuming continuity."""
+    lines: list[str] = []
+    for table in tables:
+        for column in table.columns:
+            if column["name"].upper() not in {"YEARMONTH", "YEARWEEK"}:
+                continue
+            values = [value for value in column.get("values", []) if value is not None]
+            low, high = (min(values), max(values)) if values else (column.get("min"), column.get("max"))
+            if low is not None and high is not None:
+                detail = f"テーブル {table.name}: {low} 〜 {high}（{column['name'].upper()}）"
+                if table.product and table.frequency:
+                    detail += f" 商品 {table.product}、データ粒度 {table.frequency}"
+                lines.append(detail)
+    return "\n".join(lines)
 
 
 def to_json_value(value: Any) -> Any:
@@ -78,15 +137,30 @@ def validate_select(sql: str) -> str:
     return sql
 
 
-def load_knowledge(directory: Path) -> str:
-    if not directory.is_dir():
-        return ""
-    parts: list[str] = []
-    for path in sorted(directory.rglob("*")):
-        if path.is_file() and path.suffix.lower() in {".md", ".txt"}:
-            text = path.read_text(encoding="utf-8", errors="replace").strip()
-            if text:
-                parts.append(f"<!-- {path.relative_to(directory).as_posix()} -->\n{text}")
+def load_knowledge(directory: Path, remote_documents: dict[str, str | None] | None = None) -> str:
+    disabled = set(PRODUCTS) - set(ENABLED_PRODUCTS)
+    documents: dict[str, str] = {}
+    if directory.is_dir():
+        for path in sorted(directory.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in {".md", ".txt"}:
+                continue
+            relative = path.relative_to(directory).as_posix()
+            documents[relative] = path.read_text(encoding="utf-8", errors="replace")
+    if remote_documents is not None:
+        for path, content in remote_documents.items():
+            if content is None:
+                documents.pop(path, None)
+            else:
+                documents[path] = content
+    parts = []
+    for relative, text in sorted(documents.items()):
+        # Product-specific knowledge lives in data_knowledge/<product>/; skip products not yet enabled.
+        path_parts = Path(relative).parts
+        if len(path_parts) > 2 and path_parts[0] == "data_knowledge" and path_parts[1] in disabled:
+            continue
+        text = text.strip()
+        if text:
+            parts.append(f"<!-- {relative} -->\n{text}")
     knowledge = "\n\n".join(parts)
     if len(knowledge) > MAX_KNOWLEDGE_CHARS:
         logger.warning("Knowledge exceeds %s characters and was truncated.", MAX_KNOWLEDGE_CHARS)
@@ -95,6 +169,9 @@ def load_knowledge(directory: Path) -> str:
 
 
 class DataStore:
+    engine = "DuckDB"
+    label = "ローカルExcel"
+
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = data_dir
         self._lock = threading.RLock()
@@ -106,16 +183,18 @@ class DataStore:
     def _source_files(self) -> list[Path]:
         if not self.data_dir.is_dir():
             return []
+        disabled = set(PRODUCTS) - set(ENABLED_PRODUCTS)
         return sorted(
-            path for path in self.data_dir.glob("*.xlsx")
+            path for path in self.data_dir.rglob("*.xlsx")
             if path.is_file() and not path.name.startswith("~$")
+            and not (len(parts := path.relative_to(self.data_dir).parts) > 1 and parts[0] in disabled)
         )
 
     def _current_fingerprint(self) -> tuple[tuple[str, int, int], ...]:
         fingerprint = []
         for path in self._source_files():
             stat = path.stat()
-            fingerprint.append((path.name, stat.st_mtime_ns, stat.st_size))
+            fingerprint.append((path.relative_to(self.data_dir).as_posix(), stat.st_mtime_ns, stat.st_size))
         return tuple(fingerprint)
 
     def ensure_loaded(self) -> None:
@@ -147,12 +226,26 @@ class DataStore:
         used_names: set[str] = set()
         try:
             for path in files:
-                name = table_name_for(path)
+                relative = path.relative_to(self.data_dir)
+                product: str | None = None
+                frequency: str | None = None
+                if len(relative.parts) > 1:
+                    if (len(relative.parts) < 3 or relative.parts[0] not in PRODUCTS
+                            or relative.parts[1] not in FREQUENCIES):
+                        raise ValueError(
+                            f"{relative.as_posix()}: use TV/Monthly, TV/Weekly, BAR/Monthly or BAR/Weekly."
+                        )
+                    product, frequency = relative.parts[:2]
+                name = dataset_table_name(product, frequency) if product and frequency else table_name_for(relative)
                 if name in used_names:
+                    if product and frequency:
+                        raise ValueError(f"{product}/{frequency}: put only one Excel file in each dataset folder.")
                     raise ValueError(f"Duplicate table name: {name}")
                 used_names.add(name)
                 self._load_workbook(connection, path, name)
-                tables.append(self._profile(connection, name, path.name))
+                info = self._profile(connection, name, relative.as_posix())
+                info.product, info.frequency = product, frequency
+                tables.append(info)
             connection.execute("SET enable_external_access = false")
             connection.execute("SET lock_configuration = true")
         except Exception:
@@ -210,32 +303,10 @@ class DataStore:
         return info
 
     def schema_text(self, snapshot: DataSnapshot | None = None) -> str:
-        current = snapshot if snapshot is not None else self.snapshot()
-        lines: list[str] = []
-        for table in current.tables:
-            lines.append(f"テーブル {table.name}（元ファイル {table.source}、{table.row_count}行）")
-            for column in table.columns:
-                detail = f"- {column['name']} {column['type']}"
-                if "values" in column:
-                    detail += f" 値: {column['values']}"
-                else:
-                    detail += f" 範囲: {column.get('min')} 〜 {column.get('max')}（{column['distinct']}種類、値の一覧は省略）"
-                lines.append(detail)
-        return "\n".join(lines) if lines else "（データが登録されていません）"
+        return describe_schema((snapshot if snapshot is not None else self.snapshot()).tables)
 
     def coverage_text(self, snapshot: DataSnapshot | None = None) -> str:
-        """Describe the period each table covers, based on its YEARMONTH column."""
-        current = snapshot if snapshot is not None else self.snapshot()
-        lines: list[str] = []
-        for table in current.tables:
-            for column in table.columns:
-                if column["name"].upper() != "YEARMONTH":
-                    continue
-                values = [value for value in column.get("values", []) if value is not None]
-                low, high = (min(values), max(values)) if values else (column.get("min"), column.get("max"))
-                if low is not None and high is not None:
-                    lines.append(f"テーブル {table.name}: {low} 〜 {high}（YEARMONTH）")
-        return "\n".join(lines)
+        return describe_coverage((snapshot if snapshot is not None else self.snapshot()).tables)
 
     def status(self) -> dict[str, Any]:
         try:
@@ -243,6 +314,7 @@ class DataStore:
         except QueryError:
             pass
         return {
+            "source": self.label,
             "tables": [
                 {"name": table.name, "source": table.source, "rows": table.row_count}
                 for table in self.tables

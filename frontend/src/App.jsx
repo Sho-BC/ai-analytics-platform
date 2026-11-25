@@ -3,6 +3,7 @@ import Markdown from "react-markdown";
 import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkGfm from "remark-gfm";
 import AnalysisResult from "./AnalysisResult.jsx";
+import KnowledgeAdmin from "./KnowledgeAdmin.jsx";
 
 const suggestions = [
   {
@@ -54,6 +55,12 @@ function Icon({ name, ...props }) {
       </>
     ),
     menu: <path d="M4 7h16M4 12h16M4 17h16" />,
+    knowledge: (
+      <>
+        <path d="M5 4.5A2.5 2.5 0 0 1 7.5 2H20v17H7.5A2.5 2.5 0 0 0 5 21.5z" />
+        <path d="M5 4.5v17M9 7h7M9 11h7" />
+      </>
+    ),
     arrow: <path d="M12 21V4m-7 7 7-7 7 7" />,
     close: <path d="m6 6 12 12M6 18 18 6" />,
     stop: <rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none" />,
@@ -146,9 +153,9 @@ function Settings({ busy, onReset, onClose, triggerRef }) {
               <li key={table.name}><code>{table.name}</code>（{table.source}・{table.rows.toLocaleString("ja-JP")}行）</li>
             ))}
           </ul>
-        ) : connection && <p className="settings-note">dataフォルダに読み込めるデータがありません。</p>}
-        {connection?.data?.error && <p className="error-text">最新のデータファイルを読み込めませんでした。ファイルの形式を確認してください。</p>}
-        <p className="settings-note">dataフォルダのExcelとknowledgeフォルダのナレッジを参照して分析します。ファイルを更新すると次の質問から反映されます。</p>
+        ) : connection && <p className="settings-note">分析できるデータがありません。</p>}
+        {connection?.data?.error && <p className="error-text">最新のデータを読み込めませんでした。{connection.data.source === "Databricks" ? "Databricksの接続設定とAIビューを確認してください。" : "ファイルの形式を確認してください。"}</p>}
+        <p className="settings-note">{connection?.data?.source ?? "データ"}とknowledgeフォルダのナレッジを参照して分析します。</p>
       </section>
       <section>
         <h3>会話</h3>
@@ -160,11 +167,13 @@ function Settings({ busy, onReset, onClose, triggerRef }) {
 }
 
 export default function App() {
+  const [mode, setMode] = useState("chat");
   const [messages, setMessages] = useState([]);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState(null);
   const [error, setError] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(() => !isMobile() && localStorage.getItem(sidebarStorageKey) !== "false");
   const inputRef = useRef(null);
   const settingsButtonRef = useRef(null);
@@ -175,15 +184,15 @@ export default function App() {
   const limitReached = messages.length >= maxMessages;
 
   useEffect(() => {
-    if (hasConversation) bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages, pending, hasConversation]);
+    if (mode === "chat" && hasConversation) bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages, pending, hasConversation, mode]);
 
   useEffect(() => {
     const input = inputRef.current;
-    if (!input) return;
+    if (!input || mode !== "chat") return;
     input.style.height = "";
     input.style.height = `${Math.min(160, Math.max(input.offsetHeight, input.scrollHeight))}px`;
-  }, [draft, hasConversation]);
+  }, [draft, hasConversation, mode]);
 
   useEffect(() => () => requestRef.current?.abort(), []);
 
@@ -242,6 +251,7 @@ export default function App() {
 
   function resetConversation() {
     if (busy) return;
+    setMode("chat");
     setMessages([]);
     setDraft("");
     setError("");
@@ -308,6 +318,10 @@ export default function App() {
             <Icon name="newChat" />
             <span>新しい会話</span>
           </button>
+          <button className="sidebar-item" onClick={() => { closeSidebarOnMobile(); setAdminOpen(true); }} title="ナレッジ管理">
+            <Icon name="knowledge" />
+            <span>ナレッジ管理</span>
+          </button>
         </nav>
         <div className="sidebar-bottom">
           <button ref={settingsButtonRef} className="sidebar-item" onClick={() => { closeSidebarOnMobile(); setSettingsOpen(true); }} aria-label="設定を開く" title="設定">
@@ -324,6 +338,17 @@ export default function App() {
         </button>
         <span>GSM 市場分析AI</span>
       </div>
+      {adminOpen ? (
+        <KnowledgeAdmin onBack={() => setAdminOpen(false)} />
+      ) : (
+      <>
+      <div className="mode-header">
+        <div className="mode-switch" role="group" aria-label="画面の切り替え">
+          <button type="button" className={mode === "chat" ? "selected" : ""} aria-pressed={mode === "chat"} onClick={() => setMode("chat")}>Chat</button>
+          <button type="button" className={mode === "agent" ? "selected" : ""} aria-pressed={mode === "agent"} onClick={() => setMode("agent")}>Agent</button>
+        </div>
+      </div>
+      <div className="chat-view" hidden={mode !== "chat"}>
       {!hasConversation ? (
         <main className="welcome">
           <h1>何を分析しますか？</h1>
@@ -370,6 +395,10 @@ export default function App() {
           </div>
           <div className="conversation-composer">{composer}</div>
         </main>
+      )}
+      </div>
+      {mode === "agent" && <main className="agent-view">coming soon...</main>}
+      </>
       )}
       </div>
       {settingsOpen && <Settings busy={busy} onReset={resetConversation} onClose={() => setSettingsOpen(false)} triggerRef={settingsButtonRef} />}
