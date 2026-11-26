@@ -199,8 +199,7 @@ export default function KnowledgeAdmin({ onBack }) {
       {!status?.enabled ? (
         <section className="admin-card">
           <h2>管理機能は無効です</h2>
-          <p>ローカル開発時に限り、バックエンド環境変数 <code>KNOWLEDGE_ADMIN_ENABLED=true</code> を設定して再起動してください。</p>
-          <p className="settings-note">認証なしで使えるのはローカル開発時だけです。外部公開環境では有効にしないでください。</p>
+          <p>バックエンド環境変数 <code>KNOWLEDGE_ADMIN_ENABLED=true</code> を設定して再起動してください。</p>
         </section>
       ) : !status.configured ? (
         <section className="admin-card"><h2>Databricks接続が必要です</h2><p>管理用サービスプリンシパルのOAuth認証情報をバックエンドに設定してください。</p></section>

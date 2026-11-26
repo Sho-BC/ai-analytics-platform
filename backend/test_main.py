@@ -189,6 +189,510 @@ class ChatTests(unittest.TestCase):
                 chart = main.normalize_chart(raw, columns, rows)
                 self.assertEqual((chart.type, chart.x, chart.series), expected)
 
+    def test_heatmap_validates_cells_totals_and_numeric_values(self) -> None:
+        columns = ["band", "size", "share", "delta", "__heatmap_total_row", "__heatmap_total_column"]
+        rows = [
+            ["low", "small", 40.0, 5.0, 0, 0],
+            ["high", "small", 60.0, -5.0, 0, 0],
+            [None, "small", 100.0, 0.0, 0, 1],
+            ["low", None, 40.0, 5.0, 1, 0],
+            ["high", None, 60.0, -5.0, 1, 0],
+            [None, None, 100.0, 0.0, 1, 1],
+        ]
+        raw = {"type": "heatmap", "x": "BAND", "series": "size", "y": "share",
+               "y_format": "percent", "color_mode": "change", "change": "delta",
+               "change_format": "point", "context": "市場全体、2月と1月のシェア差"}
+        chart = main.normalize_chart(raw, columns, rows)
+        self.assertEqual((chart.type, chart.x, chart.change), ("heatmap", "band", "delta"))
+        self.assertEqual(main.normalize_chart(raw, columns, []).type, "table")
+        raw_value = {**raw, "color_mode": "value", "change": None, "change_format": None}
+        self.assertEqual(main.normalize_chart(raw_value, columns, rows).color_mode, "value")
+        for invalid_raw, invalid_rows in (
+            ({**raw, "change": "missing"}, rows),
+            ({**raw, "context": ""}, rows),
+            (raw, rows + [rows[0]]),
+            (raw, rows[:-1]),
+            (raw, [[*rows[0][:3], "not numeric", *rows[0][4:]], *rows[1:]]),
+            (raw_value, [[*rows[0][:2], -1, *rows[0][3:]], *rows[1:]]),
+        ):
+            with self.subTest(raw=invalid_raw, rows=invalid_rows), self.assertRaises(main.HTTPException):
+                main.normalize_chart(invalid_raw, columns, invalid_rows)
+
+    def test_heatmap_example_calculates_totals_and_missing_comparison(self) -> None:
+        knowledge = (main.KNOWLEDGE_DIR / "analysis_knowledge" / "heatmap.md").read_text(encoding="utf-8")
+        sql = knowledge.split("-- 例: 全市場に対する数量シェアと前月との差。期間は説明用。", 1)[1].split("```", 1)[0].strip()
+        value_sql = knowledge.split("-- 例: 1期間の数量を青の濃淡で表示。期間は説明用。", 1)[1].split("```", 1)[0].strip()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tv_monthly.xlsx"
+            workbook = Workbook()
+            sheet = workbook.active
+            assert sheet is not None
+            sheet.append(["YEARMONTH", "PRICE_RANGE_IN_USD", "INCH_GROUP_BPT_FY18", "UNITS"])
+            for row in [
+                (202501, "low", "small", 20), (202501, "high", "small", 80),
+                (202502, "low", "small", 40), (202502, "high", "small", 40),
+                (202502, "low", "large", 20),
+            ]:
+                sheet.append(row)
+            workbook.save(path)
+            workbook.close()
+            store = analytics.DataStore(Path(directory))
+            result = store.run_query(sql)
+            value_result = store.run_query(value_sql)
+        mapped = {tuple(row[:2]): row[2:] for row in result["rows"]}
+        self.assertEqual(mapped[("low", "small")], [40.0, 20.0, 0, 0])
+        self.assertEqual(mapped[("high", "small")], [40.0, -40.0, 0, 0])
+        self.assertEqual(mapped[("low", "large")], [20.0, None, 0, 0])
+        self.assertEqual(mapped[(None, "small")], [80.0, -20.0, 0, 1])
+        self.assertEqual(mapped[("low", None)], [60.0, 40.0, 1, 0])
+        self.assertEqual(mapped[(None, None)], [100.0, 0.0, 1, 1])
+        values = {tuple(row[:2]): row[2:] for row in value_result["rows"]}
+        self.assertEqual(values[("low", "small")], [40, 0, 0])
+        self.assertEqual(values[(None, "small")], [80, 0, 1])
+        self.assertEqual(values[(None, None)], [100, 1, 1])
+
+    def test_heatmap_query_response_contains_chart_metadata(self) -> None:
+        sql = (
+            "SELECT * FROM (VALUES "
+            "('low', 'small', 40.0, 5.0, 0, 0), "
+            "(NULL, 'small', 40.0, 5.0, 0, 1), "
+            "('low', NULL, 40.0, 5.0, 1, 0), "
+            "(NULL, NULL, 40.0, 5.0, 1, 1)) "
+            "AS t(band, size, share, delta, __heatmap_total_row, __heatmap_total_column)"
+        )
+        chart = {"type": "heatmap", "x": "band", "series": "size", "y": "share",
+                 "y_format": "percent", "color_mode": "change", "change": "delta",
+                 "change_format": "point", "context": "市場全体、2月と1月のシェア差"}
+        with patch.object(main, "OpenAI") as factory:
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.side_effect = [
+                plan(action="query", sql=sql, title="シェア変化", chart=chart), reply("集計結果"),
+            ]
+            response = self.post([{"role": "user", "content": "前月比をヒートマップで"}])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["analysis"]["chart"]["color_mode"], "change")
+        self.assertEqual(response.json()["analysis"]["rows"][0], ["low", "small", 40.0, 5.0, 0, 0])
+
+    def test_trellis_validates_axes_series_and_totals(self) -> None:
+        columns = ["band", "size", "brand", "share", "__trellis_total_row", "__trellis_total_column"]
+        rows = [
+            ["low", "small", "A", 25, 0, 0],
+            ["low", "small", "B", 75, 0, 0],
+            [None, "small", "A", 25, 0, 1],
+            [None, "small", "B", 75, 0, 1],
+            ["low", None, "A", 25, 1, 0],
+            ["low", None, "B", 75, 1, 0],
+            [None, None, "A", 25, 1, 1],
+            [None, None, "B", 75, 1, 1],
+        ]
+        raw = {"type": "trellis", "x": "BAND", "facet_row": "SIZE", "series": "brand",
+               "y": "share", "y_format": "percent", "context": "全ブランドを分母としたシェア"}
+        chart = main.normalize_chart(raw, columns, rows)
+        self.assertEqual((chart.type, chart.x, chart.facet_row, chart.series), ("trellis", "band", "size", "brand"))
+        for order in ("price_asc", "price_desc", "result"):
+            self.assertEqual(main.normalize_chart({**raw, "x_order": order}, columns, rows).model_dump()["x_order"], order)
+        self.assertEqual(main.normalize_chart(raw, columns, []).type, "table")
+        for invalid_raw, invalid_rows in (
+            ({**raw, "facet_row": "brand"}, rows),
+            ({**raw, "context": ""}, rows),
+            ({**raw, "x_order": "invalid"}, rows),
+            (raw, rows + [rows[0]]),
+            (raw, rows[:-1]),
+            (raw, [[*rows[0][:3], "not numeric", *rows[0][4:]], *rows[1:]]),
+        ):
+            with self.subTest(raw=invalid_raw, rows=invalid_rows), self.assertRaises(main.HTTPException):
+                main.normalize_chart(invalid_raw, columns, invalid_rows)
+
+    def test_trellis_example_calculates_weighted_totals_including_other_brands(self) -> None:
+        knowledge = (main.KNOWLEDGE_DIR / "analysis_knowledge" / "trellis.md").read_text(encoding="utf-8")
+        sql = knowledge.split("-- 例: ブランド別の数量シェア。期間は説明用。", 1)[1].split("```", 1)[0].strip()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tv_monthly.xlsx"
+            workbook = Workbook()
+            sheet = workbook.active
+            assert sheet is not None
+            sheet.append(["YEARMONTH", "PRICE_RANGE_IN_USD", "INCH_GROUP_BPT_FY18", "BRAND_MAIN", "UNITS"])
+            for row in [
+                (202502, "low", "small", "A", 10), (202502, "low", "small", "Others", 90),
+                (202502, "high", "small", "A", 45), (202502, "high", "small", "Others", 5),
+                (202502, "low", "large", "A", 20), (202502, "low", "large", "Others", 30),
+            ]:
+                sheet.append(row)
+            workbook.save(path)
+            workbook.close()
+            result = analytics.DataStore(Path(directory)).run_query(sql)
+        columns, rows = result["columns"], result["rows"]
+        raw = {"type": "trellis", "x": "price_band", "facet_row": "size_band", "series": "brand",
+               "y": "share_pct", "y_format": "percent", "context": "全ブランドを分母としたシェア"}
+        self.assertEqual(main.normalize_chart(raw, columns, rows).type, "trellis")
+        mapped = {(row[0], row[1], row[2], row[5], row[6]): row[4] for row in rows}
+        self.assertAlmostEqual(mapped[("low", "small", "A", 0, 0)], 10)
+        self.assertAlmostEqual(mapped[("high", "small", "A", 0, 0)], 90)
+        self.assertAlmostEqual(mapped[(None, "small", "A", 0, 1)], 100 * 55 / 150)
+        self.assertAlmostEqual(mapped[(None, None, "A", 1, 1)], 37.5)
+        self.assertAlmostEqual(mapped[(None, None, "Others", 1, 1)], 62.5)
+
+    def test_trellis_example_orders_price_bands_by_numeric_value(self) -> None:
+        knowledge = (main.KNOWLEDGE_DIR / "analysis_knowledge" / "trellis.md").read_text(encoding="utf-8")
+        sql = knowledge.split("-- 例: ブランド別の数量シェア。期間は説明用。", 1)[1].split("```", 1)[0].strip()
+        with tempfile.TemporaryDirectory() as directory:
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.append(["YEARMONTH", "PRICE_RANGE_IN_USD", "INCH_GROUP_BPT_FY18", "BRAND_MAIN", "UNITS"])
+            for band in ("A. 1,000 +", "C. 0 < 100", "B. 100 < 1,000"):
+                sheet.append([202502, band, "50 - 59", "A", 10])
+            workbook.save(Path(directory) / "tv_monthly.xlsx")
+            workbook.close()
+            result = analytics.DataStore(Path(directory)).run_query(sql)
+        bands = [row[0] for row in result["rows"] if row[5] == 0 and row[6] == 0]
+        self.assertEqual(bands, ["C. 0 < 100", "B. 100 < 1,000", "A. 1,000 +"])
+
+    def test_trellis_response_preserves_requested_price_order(self) -> None:
+        sql = (
+            "SELECT * FROM (VALUES "
+            "('A. 100 +', 'large', 'A', 10, 0, 0), "
+            "(NULL, 'large', 'A', 10, 0, 1), "
+            "('A. 100 +', NULL, 'A', 10, 1, 0), "
+            "(NULL, NULL, 'A', 10, 1, 1)) "
+            "AS t(band, size, brand, units, __trellis_total_row, __trellis_total_column)"
+        )
+        chart = {"type": "trellis", "x": "band", "facet_row": "size", "series": "brand",
+                 "y": "units", "y_format": "number", "x_order": "price_desc", "context": "高い順"}
+        with patch.object(main, "OpenAI") as factory:
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.side_effect = [
+                plan(action="query", sql=sql, title="トレリス", chart=chart), reply("集計結果"),
+            ]
+            response = self.post([{"role": "user", "content": "価格帯の高い順に表示"}])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["analysis"]["chart"]["x_order"], "price_desc")
+
+    def test_hit_list_query_response_contains_ranks_and_market_totals(self) -> None:
+        sql = (
+            "SELECT * FROM (VALUES "
+            "('market', '2026-05', 'Japan', 'JPY', NULL, NULL, NULL, NULL, 100.0, 10000.0), "
+            "('model', '2026-05', 'Japan', 'JPY', 'A', 'M1', 'LCD', '2K', 10.0, 1000.0), "
+            "('model', '2026-05', 'Japan', 'JPY', 'B', 'M2', 'OLED', '4K', 10.0, 2000.0)) "
+            "AS t(record_type, period, country, currency, brand, model, panel, resolution, units, value)"
+        )
+        chart = {"type": "hit_list", "rank_by": "units", "rank_limit": 1, "context": "日本・5月"}
+        with patch.object(main, "OpenAI") as factory:
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.side_effect = [
+                plan(action="query", sql=sql, title="ヒットリスト", chart=chart), reply("集計結果"),
+            ]
+            response = self.post([{"role": "user", "content": "日本の数量ヒットリスト"}])
+        self.assertEqual(response.status_code, 200)
+        analysis = response.json()["analysis"]
+        self.assertEqual([row[1] for row in analysis["rows"]], [1, 1])
+        self.assertEqual(analysis["chart"]["hit_periods"][0]["units"], 100)
+        self.assertEqual(analysis["chart"]["hit_periods"][0]["top_units"], 20)
+        summary_prompt = ai.chat.completions.create.call_args_list[1].kwargs["messages"][1]["content"]
+        self.assertIn("市場全体と表示上位の合計", summary_prompt)
+
+    def test_hit_list_rejects_truncation_and_invalid_ranking(self) -> None:
+        chart = {"type": "hit_list", "rank_by": "units", "rank_limit": 10, "context": "日本"}
+        raw_result = {"columns": ["record_type"], "rows": [["model"]], "row_count": 1,
+                      "truncated": True, "sql": "SELECT 1"}
+        with patch.object(main, "OpenAI") as factory, patch.object(self.store, "run_query", return_value=raw_result):
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.return_value = plan(action="query", sql="SELECT 1", chart=chart)
+            response = self.post([{"role": "user", "content": "ヒットリスト"}])
+        self.assertEqual(response.status_code, 422)
+        for invalid in ({**chart, "rank_by": "bad"}, {**chart, "rank_limit": 0}, {**chart, "rank_limit": True}):
+            with self.subTest(chart=invalid), self.assertRaises(main.HTTPException):
+                main.normalize_chart(invalid, main.HIT_LIST_COLUMNS, [])
+
+    def test_hit_list_keeps_market_when_no_rankable_models(self) -> None:
+        sql = (
+            "SELECT * FROM (VALUES "
+            "('market', '2026-05', 'Japan', 'JPY', NULL, NULL, NULL, NULL, 100.0, 10000.0), "
+            "('model', '2026-05', 'Japan', 'JPY', 'A', '<Others>', 'LCD', '2K', 100.0, 10000.0)) "
+            "AS t(record_type, period, country, currency, brand, model, panel, resolution, units, value)"
+        )
+        chart = {"type": "hit_list", "rank_by": "units", "rank_limit": 10, "context": "日本・5月"}
+        with patch.object(main, "OpenAI") as factory:
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.return_value = plan(action="query", sql=sql, title="ヒットリスト", chart=chart)
+            response = self.post([{"role": "user", "content": "日本の数量ヒットリスト"}])
+        self.assertEqual(response.status_code, 200)
+        analysis = response.json()["analysis"]
+        self.assertEqual(analysis["rows"], [])
+        self.assertEqual(analysis["chart"]["type"], "hit_list")
+        self.assertEqual(analysis["chart"]["hit_periods"][0]["units"], 100)
+        self.assertIn("ランキング対象モデルがありません", response.json()["reply"])
+
+    def test_empty_hit_list_result_reports_no_data(self) -> None:
+        chart = {"type": "hit_list", "rank_by": "units", "rank_limit": 10, "context": "日本"}
+        sql = "SELECT * FROM (VALUES ('model', 'Japan')) AS t(record_type, country) WHERE 1 = 0"
+        with patch.object(main, "OpenAI") as factory:
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.return_value = plan(action="query", sql=sql, title="ヒットリスト", chart=chart)
+            response = self.post([{"role": "user", "content": "日本のヒットリスト"}])
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("該当するデータがありません", response.json()["reply"])
+        self.assertEqual(ai.chat.completions.create.call_count, 1)
+
+    def test_price_map_query_response_uses_market_totals(self) -> None:
+        sql = (
+            "SELECT * FROM (VALUES "
+            "('band', 'USA', 'USD', 'A. 100 +', NULL, NULL, NULL, NULL, NULL), "
+            "('market', 'USA', 'USD', NULL, NULL, NULL, NULL, 100.0, 10000.0), "
+            "('model', 'USA', 'USD', NULL, 'A', 'M1', 'LCD', 10.0, 1000.0)) "
+            "AS t(record_type, country, currency, price_band, brand, model, panel, units, value)"
+        )
+        chart = {"type": "price_map", "context": "米国の現地通貨、市場全体を分母"}
+        with patch.object(main, "OpenAI") as factory:
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.side_effect = [
+                plan(action="query", sql=sql, title="PriceMap", chart=chart), reply("集計結果"),
+            ]
+            response = self.post([{"role": "user", "content": "米国のPriceMap"}])
+        self.assertEqual(response.status_code, 200)
+        analysis = response.json()["analysis"]
+        self.assertEqual(analysis["chart"]["type"], "price_map")
+        self.assertEqual(analysis["chart"]["price_bands"], ["A. 100 +"])
+        self.assertEqual((analysis["chart"]["price_country"], analysis["chart"]["price_currency"]), ("USA", "USD"))
+        self.assertEqual(analysis["rows"], [["A. 100 +", "A", "M1", "LCD", 100.0, 10.0, 10.0, 10.0]])
+
+    def test_price_map_and_hit_list_return_requested_currency(self) -> None:
+        cases = [
+            (
+                "price_map",
+                "SELECT * FROM (VALUES "
+                "('band', 'Japan', 'USD', 'A. 100 +', NULL, NULL, NULL, NULL, NULL), "
+                "('market', 'Japan', 'USD', NULL, NULL, NULL, NULL, 100.0, 10000.0), "
+                "('model', 'Japan', 'USD', NULL, 'A', 'M1', 'LCD', 10.0, 1000.0)) "
+                "AS t(record_type, country, currency, price_band, brand, model, panel, units, value)",
+                {"type": "price_map", "context": "日本・米ドル"},
+                "price_currency",
+            ),
+            (
+                "hit_list",
+                "SELECT * FROM (VALUES "
+                "('market', '2026-05', 'Japan', 'USD', NULL, NULL, NULL, NULL, 100.0, 10000.0), "
+                "('model', '2026-05', 'Japan', 'USD', 'A', 'M1', 'LCD', '4K', 10.0, 1000.0)) "
+                "AS t(record_type, period, country, currency, brand, model, panel, resolution, units, value)",
+                {"type": "hit_list", "rank_by": "value", "rank_limit": 10, "context": "日本・米ドル"},
+                "hit_currency",
+            ),
+        ]
+        for chart_type, sql, chart, currency_field in cases:
+            with self.subTest(chart=chart_type), patch.object(main, "OpenAI") as factory:
+                ai = factory.return_value.__enter__.return_value
+                ai.chat.completions.create.side_effect = [
+                    plan(action="query", sql=sql, title="分析", chart=chart), reply("集計結果"),
+                ]
+                response = self.post([{"role": "user", "content": "日本の米ドル建ての分析"}])
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["analysis"]["chart"][currency_field], "USD")
+
+    def test_empty_price_map_result_reports_no_data(self) -> None:
+        chart = {"type": "price_map", "context": "米国"}
+        sql = "SELECT * FROM (VALUES ('model', 'USA')) AS t(record_type, country) WHERE 1 = 0"
+        with patch.object(main, "OpenAI") as factory:
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.return_value = plan(action="query", sql=sql, title="PriceMap", chart=chart)
+            response = self.post([{"role": "user", "content": "米国のPriceMap"}])
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("該当するデータがありません", response.json()["reply"])
+        self.assertEqual(ai.chat.completions.create.call_count, 1)
+
+    def test_model_map_validates_dimensions_and_model_values(self) -> None:
+        columns = ["size", "panel", "price", "brand", "model", "units"]
+        rows = [
+            ["large", "LCD", "low", "A", "A1", 10],
+            ["large", "LCD", "low", "A", "A2", 0],
+            ["large", "OLED", "high", "B", "B1", None],
+        ]
+        raw = {"type": "model_map", "row_dimensions": ["SIZE", "panel"],
+               "column_dimensions": ["price", "brand"], "model": "model", "y": "units",
+               "y_format": "number", "context": "サイズと価格帯ごとの数量"}
+        chart = main.normalize_chart(raw, columns, rows)
+        self.assertEqual((chart.type, chart.row_dimensions, chart.column_dimensions, chart.model),
+                         ("model_map", ["size", "panel"], ["price", "brand"], "model"))
+        self.assertEqual(main.normalize_chart({**raw, "y": None}, columns, rows).y, None)
+        self.assertEqual(main.normalize_chart(raw, columns, []).type, "table")
+        for invalid_raw, invalid_rows in (
+            ({**raw, "row_dimensions": []}, rows),
+            ({**raw, "column_dimensions": ["missing"]}, rows),
+            ({**raw, "column_dimensions": ["price", "size"]}, rows),
+            ({**raw, "model": "units"}, rows),
+            ({**raw, "y": "missing"}, rows),
+            ({**raw, "context": ""}, rows),
+            (raw, rows + [rows[0]]),
+            (raw, [["large", "LCD", "low", "A", "A1", float("inf")]]),
+            (raw, [["large", "LCD", "low", "A", "A1", "10"]]),
+        ):
+            with self.subTest(raw=invalid_raw, rows=invalid_rows), self.assertRaises(main.HTTPException):
+                main.normalize_chart(invalid_raw, columns, invalid_rows)
+        oversized = [[str(i), "LCD", str(i), "A", "M", 1] for i in range(142)]
+        with self.assertRaises(main.HTTPException) as error:
+            main.normalize_chart(raw, columns, oversized)
+        self.assertEqual(error.exception.status_code, 422)
+
+    def test_model_map_example_aggregates_each_model_in_its_cell(self) -> None:
+        knowledge = (main.KNOWLEDGE_DIR / "analysis_knowledge" / "model_map.md").read_text(encoding="utf-8")
+        sql = knowledge.split("-- 例: 月次のサイズ帯・パネル・価格帯・ブランドごとのモデルと販売数量。期間は説明用。", 1)[1].split("```", 1)[0].strip()
+        with tempfile.TemporaryDirectory() as directory:
+            workbook = Workbook()
+            sheet = workbook.active
+            assert sheet is not None
+            sheet.append(["YEARMONTH", "INCH_GROUP_BPT_FY18", "PANEL_TYPE",
+                          "PRICE_RANGE_IN_USD", "BRAND_MAIN", "MODEL", "UNITS"])
+            for row in [
+                (202502, "large", "LCD", "low", "A", "M1", 10),
+                (202502, "large", "LCD", "low", "A", "M1", 5),
+                (202502, "large", "LCD", "low", "A", "M2", 3),
+                (202502, "large", "LCD", "high", "A", "M1", 2),
+                (202501, "large", "LCD", "low", "A", "M1", 99),
+            ]:
+                sheet.append(row)
+            workbook.save(Path(directory) / "tv_monthly.xlsx")
+            workbook.close()
+            result = analytics.DataStore(Path(directory)).run_query(sql)
+        raw = {"type": "model_map", "row_dimensions": ["size_band", "panel"],
+               "column_dimensions": ["price_band", "brand"], "model": "model", "y": "units",
+               "y_format": "number", "context": "テスト"}
+        self.assertEqual(main.normalize_chart(raw, result["columns"], result["rows"]).type, "model_map")
+        self.assertEqual({tuple(row) for row in result["rows"]}, {
+            ("large", "LCD", "low", "A", "M1", 15),
+            ("large", "LCD", "low", "A", "M2", 3),
+            ("large", "LCD", "high", "A", "M1", 2),
+        })
+
+    def test_vertical_size_examples_sort_numerically_with_unknown_last(self) -> None:
+        examples = [
+            ("heatmap.md", "-- 例: 1期間の数量を青の濃淡で表示。期間は説明用。", 1, 3),
+            ("heatmap.md", "-- 例: 全市場に対する数量シェアと前月との差。期間は説明用。", 1, 4),
+            ("trellis.md", "-- 例: ブランド別の数量シェア。期間は説明用。", 1, 5),
+            ("model_map.md", "-- 例: 月次のサイズ帯・パネル・価格帯・ブランドごとのモデルと販売数量。期間は説明用。", 0, None),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            workbook = Workbook()
+            sheet = workbook.active
+            assert sheet is not None
+            sheet.append(["YEARMONTH", "PRICE_RANGE_IN_USD", "INCH_GROUP_BPT_FY18",
+                          "PANEL_TYPE", "BRAND_MAIN", "MODEL", "UNITS"])
+            for index, size in enumerate(("9 - 10", "90 +", "100 +", "N/A", None)):
+                sheet.append((202502, "low", size, "LCD", "A", f"M{index}", 10))
+            workbook.save(Path(directory) / "tv_monthly.xlsx")
+            workbook.close()
+            store = analytics.DataStore(Path(directory))
+            for filename, marker, size_index, total_index in examples:
+                with self.subTest(example=marker):
+                    knowledge = (main.KNOWLEDGE_DIR / "analysis_knowledge" / filename).read_text(encoding="utf-8")
+                    sql = knowledge.split(marker, 1)[1].split("```", 1)[0].strip()
+                    result = store.run_query(sql)
+                    sizes = list(dict.fromkeys(
+                        row[size_index] for row in result["rows"] if total_index is None or row[total_index] == 0
+                    ))
+                    self.assertEqual(sizes[:3], ["100 +", "90 +", "9 - 10"])
+                    self.assertEqual(set(sizes[3:]), {"N/A", None})
+
+    def test_model_map_query_response_and_truncation(self) -> None:
+        chart = {"type": "model_map", "row_dimensions": ["size"], "column_dimensions": ["brand"],
+                 "model": "model", "y": "units", "y_format": "number", "context": "サイズとブランド別"}
+        sql = "SELECT * FROM (VALUES ('large', 'A', 'M1', 10), ('large', 'A', 'M2', 20)) AS t(size, brand, model, units)"
+        with patch.object(main, "OpenAI") as factory:
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.side_effect = [
+                plan(action="query", sql=sql, title="モデルマップ", chart=chart), reply("集計結果"),
+            ]
+            response = self.post([{"role": "user", "content": "モデルマップを表示"}])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["analysis"]["chart"]["row_dimensions"], ["size"])
+        self.assertEqual(len(response.json()["analysis"]["rows"]), 2)
+
+        result = {"columns": ["size", "brand", "model", "units"], "rows": [["large", "A", "M1", 10]],
+                  "row_count": 1, "truncated": True, "sql": sql}
+        with patch.object(main, "OpenAI") as factory, patch.object(self.store, "run_query", return_value=result):
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.return_value = plan(action="query", sql=sql, title="モデルマップ", chart=chart)
+            response = self.post([{"role": "user", "content": "モデルマップを表示"}])
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(ai.chat.completions.create.call_count, 1)
+
+    def test_map_validates_country_and_regional_results(self) -> None:
+        columns = ["area", "location", "brand", "total", "amount"]
+        rows = [
+            ["Asia", "Japan", "A", 100, 30], ["Asia", "Japan", "B", 100, 20],
+            ["Asia", "China", "A", 100, 30], ["Asia", "China", "B", 100, 20],
+        ]
+        raw = {"type": "map", "x": "AREA", "location": "location", "y": "total",
+               "series": "brand", "slice": "amount", "map_mode": "pie",
+               "y_format": "number", "context": "全ブランドを分母とした内訳"}
+        chart = main.normalize_chart(raw, columns, rows)
+        self.assertEqual((chart.type, chart.x, chart.location, chart.map_mode), ("map", "area", "location", "pie"))
+        country = {**raw, "x": "location", "map_mode": "bubble", "series": None, "slice": None}
+        self.assertEqual(main.normalize_chart(country, columns, [rows[0]]).type, "map")
+        self.assertEqual(main.normalize_chart(raw, columns, []).type, "table")
+        for invalid_raw, invalid_rows in (
+            ({**raw, "slice": "total"}, rows),
+            ({**raw, "context": ""}, rows),
+            (raw, rows + [rows[0]]),
+            (raw, [rows[0], ["Asia", "China", "A", 99, 30]]),
+            (raw, [rows[0], ["Asia", "China", "A", 100, 31]]),
+            (raw, [["Asia", "Japan", "A", 100, 101]]),
+            (raw, [["Asia", "Japan", "A", 100, -1]]),
+            (raw, [["Asia", "Japan", "A", float("nan"), 1]]),
+            ({**country, "series": "brand"}, [rows[0]]),
+        ):
+            with self.subTest(raw=invalid_raw, rows=invalid_rows), self.assertRaises(main.HTTPException):
+                main.normalize_chart(invalid_raw, columns, invalid_rows)
+
+    def test_map_example_keeps_regional_totals_across_countries(self) -> None:
+        knowledge = (main.KNOWLEDGE_DIR / "analysis_knowledge" / "world_map.md").read_text(encoding="utf-8")
+        sql = knowledge.split("-- 例: 広域別の数量と全ブランドの内訳。期間は説明用。", 1)[1].split("```", 1)[0].strip()
+        with tempfile.TemporaryDirectory() as directory:
+            workbook = Workbook()
+            sheet = workbook.active
+            assert sheet is not None
+            sheet.append(["YEARMONTH", "AREA", "LOCATION", "BRAND_MAIN", "UNITS"])
+            for row in [
+                (202502, "Asia", "Japan", "A", 10), (202502, "Asia", "Japan", "B", 20),
+                (202502, "Asia", "China", "A", 30), (202502, "Asia", "China", "B", 40),
+                (202502, "Europe", "France", "A", 50),
+            ]:
+                sheet.append(row)
+            workbook.save(Path(directory) / "tv_monthly.xlsx")
+            workbook.close()
+            result = analytics.DataStore(Path(directory)).run_query(sql)
+        raw = {"type": "map", "map_mode": "pie", "x": "area", "location": "location",
+               "y": "total_units", "series": "brand", "slice": "brand_units",
+               "y_format": "number", "context": "全ブランド"}
+        self.assertEqual(main.normalize_chart(raw, result["columns"], result["rows"]).type, "map")
+        self.assertIn(["Asia", "Japan", "A", 100, 40], result["rows"])
+        self.assertIn(["Asia", "China", "B", 100, 60], result["rows"])
+        self.assertIn(["Europe", "France", "A", 50, 50], result["rows"])
+
+    def test_map_query_response_contains_chart_metadata(self) -> None:
+        sql = "SELECT * FROM (VALUES ('Japan', 100), ('USA', 50)) AS t(location, units)"
+        chart = {"type": "map", "x": "location", "location": "location", "y": "units",
+                 "series": None, "slice": None, "map_mode": "bubble", "y_format": "number", "context": "国別数量"}
+        with patch.object(main, "OpenAI") as factory:
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.side_effect = [
+                plan(action="query", sql=sql, title="国別数量", chart=chart), reply("集計結果"),
+            ]
+            response = self.post([{"role": "user", "content": "国別数量を世界地図で"}])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["analysis"]["chart"]["map_mode"], "bubble")
+        self.assertEqual(response.json()["analysis"]["rows"], [["Japan", 100], ["USA", 50]])
+
+    def test_map_rejects_truncated_results(self) -> None:
+        chart = {"type": "map", "x": "location", "location": "location", "y": "units",
+                 "series": None, "slice": None, "map_mode": "bubble", "y_format": "number", "context": "国別数量"}
+        result = {"columns": ["location", "units"], "rows": [["Japan", 100]],
+                  "row_count": 1, "truncated": True, "sql": "SELECT 1"}
+        with patch.object(main, "OpenAI") as factory, patch.object(self.store, "run_query", return_value=result):
+            ai = factory.return_value.__enter__.return_value
+            ai.chat.completions.create.return_value = plan(action="query", sql="SELECT 1", title="国別数量", chart=chart)
+            response = self.post([{"role": "user", "content": "国別数量を世界地図で"}])
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("上限", response.json()["detail"])
+        self.assertEqual(ai.chat.completions.create.call_count, 1)
+
     def test_invalid_conversations_do_not_call_ai(self) -> None:
         cases = [
             [],

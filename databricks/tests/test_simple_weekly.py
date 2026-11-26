@@ -1,6 +1,8 @@
 import ast
+import codecs
 import contextlib
 import io
+import re
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -118,6 +120,8 @@ class WeeklyNotebookTests(unittest.TestCase):
                     "COLUMNS": [("WEEK", "INT", "week")],
                     "AI_VIEW": "catalog.ai.tv_weekly",
                     "RAW_TABLE": "catalog.raw.tv_weekly",
+                    "PRICE_TIER_MASTER": "catalog.master.price_tier_threshold",
+                    "SALES_COMPANY_MASTER": "catalog.master.location_sales_company",
                     "VIEW_COMMENT": "weekly",
                     "sql_name": lambda name: f"`{name}`",
                     "sql_text": lambda value: f"'{value}'",
@@ -127,6 +131,177 @@ class WeeklyNotebookTests(unittest.TestCase):
                 statement = spark.sql.call_args.args[0]
                 self.assertTrue(statement.startswith("CREATE OR REPLACE VIEW" if exists else "CREATE VIEW"))
                 self.assertEqual("COPY *" in statement, exists)
+                self.assertIn("`IS_BF` COMMENT", statement)
+                self.assertIn("`IS_SP` COMMENT", statement)
+                self.assertIn("LEFT JOIN catalog.master.price_tier_threshold", statement)
+                self.assertIn("`FSMC` COMMENT", statement)
+                self.assertIn("LEFT JOIN catalog.master.location_sales_company", statement)
+                self.assertIn("THEN s.ASP_IN_USD ELSE s.ASP_IN_LC", statement)
+                self.assertIn("AS `IS_BF`", statement)
+                self.assertIn("AS `IS_SP`", statement)
+                self.assertIn("'<Others>'", statement)
+                self.assertIn("'Suppressed'", statement)
+
+    def test_master_columns_join_bf_sp_flags_and_sales_company(self):
+        path = SIMPLE / "02_build_ai_view.py"
+        cell = next(
+            part for part in path.read_text(encoding="utf-8").split("# COMMAND ----------")
+            if part.strip().startswith("column_comments =")
+        )
+        spark = SimpleNamespace(catalog=SimpleNamespace(tableExists=lambda _: False), sql=Mock())
+        context = {
+            "spark": spark,
+            "COLUMNS": [("MODEL", "STRING", "model")],
+            "AI_VIEW": "catalog.ai.tv_monthly",
+            "RAW_TABLE": "catalog.raw.tv_monthly",
+            "PRICE_TIER_MASTER": "catalog.master.price_tier_threshold",
+            "SALES_COMPANY_MASTER": "catalog.master.location_sales_company",
+            "VIEW_COMMENT": "monthly",
+            "sql_name": lambda name: f"`{name}`",
+            "sql_text": lambda value: "'" + value.replace("'", "''") + "'",
+        }
+        with contextlib.redirect_stdout(io.StringIO()):
+            exec(compile(cell, str(path), "exec"), context)
+
+        statement = spark.sql.call_args.args[0]
+        query = statement.split("\nAS ", 1)[1]
+        query = query.replace("`", '"')
+        query = query.replace("catalog.raw.tv_monthly", "raw")
+        query = query.replace("catalog.master.price_tier_threshold", "price_tier_threshold")
+        query = query.replace("catalog.master.location_sales_company", "location_sales_company")
+        db = duckdb.connect()
+        self.addCleanup(db.close)
+        db.execute("""
+            CREATE TABLE raw (
+                AREA VARCHAR, LOCATION VARCHAR, CURRENCY VARCHAR, MODEL VARCHAR,
+                ASP_IN_LC DOUBLE, ASP_IN_USD DOUBLE
+            )
+        """)
+        db.execute("""
+            CREATE TABLE price_tier_threshold (
+                LOCATION VARCHAR, BF_CURRENCY VARCHAR, BF_MIN DOUBLE,
+                SP_CURRENCY VARCHAR, SP_MIN DOUBLE
+            )
+        """)
+        db.execute("CREATE TABLE location_sales_company (AREA VARCHAR, LOCATION VARCHAR, FSMC VARCHAR)")
+        db.executemany(
+            "INSERT INTO raw VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("Oceania", "Australia", "AUD", "At BF", 1500, 1000),
+                ("Oceania", "Australia", "AUD", "At SP", 3000, 2000),
+                ("Oceania", "Australia", "AUD", "<Others>", 5000, 4000),
+                ("Asia", "Australia", "AUD", "Area mismatch", 1000, 700),
+                ("Other", "Unknown", "XXX", "No master", 5000, 4000),
+            ],
+        )
+        db.execute("""
+            INSERT INTO price_tier_threshold
+            VALUES ('Australia', 'AUD', 1500, 'AUD', 3000)
+        """)
+        db.execute("INSERT INTO location_sales_company VALUES ('Oceania', 'Australia', 'ANZ')")
+        results = db.execute(
+            f"SELECT MODEL, FSMC, IS_BF, IS_SP FROM ({query}) ORDER BY MODEL"
+        ).fetchall()
+        self.assertEqual(results, [
+            ("<Others>", "ANZ", False, False),
+            ("Area mismatch", None, False, False),
+            ("At BF", "ANZ", True, False),
+            ("At SP", "ANZ", True, True),
+            ("No master", None, False, False),
+        ])
+
+
+class CsvReplacementNotebookTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.path = SIMPLE / "01_prepare_csv_replacement.py"
+        cls.source = cls.path.read_text(encoding="utf-8")
+        tree = ast.parse(cls.source)
+        helper_names = {
+            "detect_encoding", "sql_name", "sql_text", "value_expression",
+            "raw_cast_error", "configured_cast_error", "stage_query",
+        }
+        helpers = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in helper_names
+        ]
+        cls.helpers = {"codecs": codecs, "re": re}
+        exec(compile(ast.Module(body=helpers, type_ignores=[]), str(cls.path), "exec"), cls.helpers)
+
+    def setUp(self):
+        self.db = duckdb.connect()
+        self.addCleanup(self.db.close)
+
+    def evaluate(self, expression, value):
+        statement = f'SELECT {expression.replace("`", chr(34))} FROM (SELECT ? AS "value")'
+        return self.db.execute(statement, [value]).fetchone()[0]
+
+    def test_selects_dataset_and_rejects_csv_from_wrong_folder(self):
+        cell = self.source.split("# COMMAND ----------")[2]
+        for dataset, folder in (("tv_monthly", "Monthly"), ("tv_weekly", "Weekly")):
+            path = f"/Volumes/dbw_gfkpoc_prod_jpe/raw/landing/TV/{folder}/data.csv"
+            values = {"dataset_id": dataset, "csv_path": path, "encoding": "auto"}
+            context = {"dbutils": SimpleNamespace(widgets=SimpleNamespace(get=values.get))}
+            with contextlib.redirect_stdout(io.StringIO()):
+                exec(compile(cell, str(self.path), "exec"), context)
+            self.assertTrue(context["RAW_TABLE"].endswith(dataset))
+            self.assertTrue(context["READY_TABLE"].startswith(f"dbw_gfkpoc_prod_jpe.raw.csv_ready_{dataset}_"))
+
+        values = {"dataset_id": "tv_weekly", "csv_path": path.replace("Weekly", "Monthly"), "encoding": "auto"}
+        context = {"dbutils": SimpleNamespace(widgets=SimpleNamespace(get=values.get))}
+        with self.assertRaisesRegex(ValueError, "直下"):
+            exec(compile(cell, str(self.path), "exec"), context)
+
+    def test_encoding_detection_rejects_ambiguous_or_invalid_data(self):
+        detect = self.helpers["detect_encoding"]
+        japanese = "\u65e5\u672c"
+        self.assertEqual(detect(io.BytesIO(b"AREA,MODEL\nAsia,ABC\n"), "auto", 2), "UTF-8")
+        self.assertEqual(detect(io.BytesIO(b"\xef\xbb\xbf" + japanese.encode()), "auto", 2), "UTF-8")
+        self.assertEqual(detect(io.BytesIO(japanese.encode("cp932")), "auto", 2), "CP932")
+        with self.assertRaisesRegex(ValueError, "両方"):
+            detect(io.BytesIO(japanese.encode()), "auto", 2)
+        with self.assertRaisesRegex(ValueError, "読み取れません"):
+            detect(io.BytesIO(b"\x81"), "auto", 1)
+        with self.assertRaisesRegex(ValueError, "読み取れません"):
+            detect(io.BytesIO(japanese.encode("cp932")), "UTF-8", 2)
+        self.assertEqual(detect(io.BytesIO(japanese.encode()), "UTF-8", 2), "UTF-8")
+
+    def test_cast_checks_reject_lossy_and_nonfinite_values(self):
+        raw_error = self.helpers["raw_cast_error"]
+        view_error = self.helpers["configured_cast_error"]
+        self.assertFalse(self.evaluate(raw_error("value", "INT"), "2026.0"))
+        self.assertTrue(self.evaluate(raw_error("value", "INT"), "1.5"))
+        self.assertTrue(self.evaluate(raw_error("value", "BIGINT"), "9223372036854775808"))
+        self.assertFalse(self.evaluate(raw_error("value", "DECIMAL(5,2)"), "1.2300"))
+        self.assertTrue(self.evaluate(raw_error("value", "DECIMAL(5,2)"), "1.234"))
+        for value in ("NaN", "Infinity", "1e400"):
+            self.assertTrue(self.evaluate(raw_error("value", "DOUBLE"), value))
+        self.assertTrue(self.evaluate(raw_error("value", "FLOAT"), "1.1"))
+        self.assertTrue(self.evaluate(view_error("value", "DOUBLE", "INT"), "1.5"))
+        self.assertTrue(self.evaluate(view_error("value", "STRING", "INT"), "1.0"))
+        self.assertTrue(self.evaluate(view_error("value", "DOUBLE", "DECIMAL(5,2)"), "1.234"))
+        self.assertFalse(self.evaluate(view_error("value", "DOUBLE", "DECIMAL(5,2)"), "1.2300"))
+
+    def test_stage_preserves_strings_deduplicates_and_leaves_raw_untouched(self):
+        self.db.execute('CREATE TABLE input_csv ("YEAR" VARCHAR, "MODEL" VARCHAR, "UNITS" VARCHAR)')
+        self.db.executemany(
+            "INSERT INTO input_csv VALUES (?, ?, ?)",
+            [("2026.0", "00123", "1.25"), ("2026.0", "00123", "1.25"), ("2026", "", "2")],
+        )
+        self.db.execute("CREATE TABLE live_raw (marker VARCHAR)")
+        self.db.execute("INSERT INTO live_raw VALUES ('original')")
+        fields = [
+            ("YEAR", "INT"), ("MODEL", "STRING"), ("UNITS", "DOUBLE"),
+            ("_source_file", "STRING"), ("_loaded_at", "TIMESTAMP"),
+        ]
+        sql = self.helpers["stage_query"]("ready_csv", "input_csv", fields, "/Volumes/input.csv")
+        sql = sql.replace("`", '"').replace("current_timestamp()", "CURRENT_TIMESTAMP")
+        self.db.execute(sql)
+        self.assertEqual(
+            self.db.execute('SELECT "YEAR", "MODEL", "UNITS" FROM ready_csv ORDER BY "UNITS"').fetchall(),
+            [(2026, "00123", 1.25), (2026, "n.a.", 2.0)],
+        )
+        self.assertEqual(self.db.execute("SELECT marker FROM live_raw").fetchall(), [("original",)])
 
 
 class WeeklySeedTests(unittest.TestCase):

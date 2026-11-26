@@ -16,6 +16,26 @@ const suggestions = [
     label: "TV市場のブランド×インチ帯の販売数量シェアをカーペットチャートで分析する",
     prompt: "TV市場の先月の販売数量シェアを、横軸をインチ帯、色分けをブランドにしたカーペットチャートで表示してください",
   },
+  {
+    icon: "bars",
+    label: "日本のTV市場のPriceMapを表示する",
+    prompt: "日本のTV市場の先月のPriceMapを、現地通貨で表示してください",
+  },
+  {
+    icon: "bars",
+    label: "日本のTV市場のモデルマップを表示する",
+    prompt: "日本のTV市場の先月のモデルマップを、行をインチ帯・パネル、列を現地通貨の価格帯・ブランドとして、モデル名と販売数量を表示してください",
+  },
+  {
+    icon: "chart",
+    label: "日本のTV市場の販売数量シェアと前年差をヒートマップで分析する",
+    prompt: "日本のTV市場の先月の販売数量シェアを、行をインチ帯、列をブランドにしたヒートマップで表示してください。シェアの分母は日本のTV市場全体とし、前年同月と比較したシェアの差をパーセントポイントで併記し、差に応じて色分けしてください",
+  },
+  {
+    icon: "bars",
+    label: "日本のTV市場のブランド別シェアをトレリスチャートで分析する",
+    prompt: "日本のTV市場の先月の販売数量について、行をインチ帯、列を現地通貨の価格帯、棒をブランドにしたトレリスチャートを表示してください。各インチ帯・価格帯の全ブランドの販売数量を分母にしたブランド別シェアを表示してください",
+  },
 ];
 const maxMessages = 60;
 const sidebarStorageKey = "sidebarOpen";
@@ -89,25 +109,15 @@ async function readResponse(response) {
   return payload;
 }
 
-function Settings({ busy, onReset, onClose, triggerRef }) {
+function AdminLogin({ onLogin, onClose, triggerRef }) {
   const dialogRef = useRef(null);
-  const [connection, setConnection] = useState(null);
+  const [password, setPassword] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
     const dialog = dialogRef.current;
     dialog.showModal();
-    const controller = new AbortController();
-    fetch("/api/health", { signal: controller.signal })
-      .then(readResponse)
-      .then(setConnection)
-      .catch((failure) => {
-        if (failure.name !== "AbortError") {
-          setError("接続状態を取得できませんでした。バックエンドの起動を確認してください。");
-        }
-      });
     return () => {
-      controller.abort();
       dialog.close();
       triggerRef.current?.focus();
     };
@@ -130,38 +140,25 @@ function Settings({ busy, onReset, onClose, triggerRef }) {
       }
     }} aria-labelledby="settings-title">
       <div className="dialog-heading">
-        <h2 id="settings-title">設定</h2>
-        <button className="icon-button" onClick={onClose} aria-label="設定を閉じる" autoFocus>
+        <h2 id="settings-title">ナレッジ管理</h2>
+        <button className="icon-button" onClick={onClose} aria-label="閉じる">
           <Icon name="close" />
         </button>
       </div>
-      <section className="connection-section">
-        <h3>AI 接続</h3>
-        {error ? <p role="alert" className="error-text">{error}</p> : (
-          <p role="status">
-            <span className={`status-dot ${connection?.configured ? "ready" : ""}`} />
-            {!connection ? "設定状態を確認中..." : connection.configured ? "Azure OpenAI 設定済み" : "Azure OpenAI 未設定"}
-          </p>
-        )}
-        <p className="settings-note">API情報はサーバー側で管理しています。設定済みの表示はAPIへの疎通を保証するものではありません。</p>
-      </section>
-      <section>
-        <h3>データ・ナレッジ</h3>
-        {connection?.data?.tables?.length ? (
-          <ul className="data-list">
-            {connection.data.tables.map((table) => (
-              <li key={table.name}><code>{table.name}</code>（{table.source}・{table.rows.toLocaleString("ja-JP")}行）</li>
-            ))}
-          </ul>
-        ) : connection && <p className="settings-note">分析できるデータがありません。</p>}
-        {connection?.data?.error && <p className="error-text">最新のデータを読み込めませんでした。{connection.data.source === "Databricks" ? "Databricksの接続設定とAIビューを確認してください。" : "ファイルの形式を確認してください。"}</p>}
-        <p className="settings-note">{connection?.data?.source ?? "データ"}とknowledgeフォルダのナレッジを参照して分析します。</p>
-      </section>
-      <section>
-        <h3>会話</h3>
-        <p className="settings-note">会話はこの画面を開いている間だけ保持されます。</p>
-        <button className="secondary-button" disabled={busy} onClick={onReset}>新しい会話を始める</button>
-      </section>
+      <form className="admin-login" onSubmit={(event) => {
+        event.preventDefault();
+        setError("");
+        if (password !== "admin") {
+          setError("パスワードが違います。");
+          return;
+        }
+        onLogin();
+      }}>
+        <label htmlFor="admin-password">管理用パスワード</label>
+        <input id="admin-password" type="password" autoComplete="current-password" autoFocus required value={password} onChange={(event) => setPassword(event.target.value)} />
+        {error && <p role="alert" className="error-text">{error}</p>}
+        <button className="secondary-button">ログイン</button>
+      </form>
     </dialog>
   );
 }
@@ -174,14 +171,43 @@ export default function App() {
   const [error, setError] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
+  const [loginOpen, setLoginOpen] = useState(false);
+  const [theme, setTheme] = useState(() => document.cookie.split("; ").includes("theme=dark") ? "dark" : "light");
   const [sidebarOpen, setSidebarOpen] = useState(() => !isMobile() && localStorage.getItem(sidebarStorageKey) !== "false");
   const inputRef = useRef(null);
   const settingsButtonRef = useRef(null);
+  const settingsMenuRef = useRef(null);
   const bottomRef = useRef(null);
   const requestRef = useRef(null);
   const busy = pending !== null;
   const hasConversation = messages.length > 0 || busy;
-  const limitReached = messages.length >= maxMessages;
+  const limitReached = messages.reduce((count, message) => count + (message.interrupted ? 2 : 1), 0) >= maxMessages;
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    document.cookie = `theme=${theme}; Max-Age=31536000; Path=/; SameSite=Lax${location.protocol === "https:" ? "; Secure" : ""}`;
+    document.querySelector('meta[name="theme-color"]').content = theme === "dark" ? "#151923" : "#f8f9fe";
+  }, [theme]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    settingsMenuRef.current?.querySelector("button")?.focus();
+    function dismiss(event) {
+      if (!settingsMenuRef.current?.contains(event.target) && !settingsButtonRef.current?.contains(event.target)) setSettingsOpen(false);
+    }
+    function escape(event) {
+      if (event.key === "Escape") {
+        setSettingsOpen(false);
+        settingsButtonRef.current?.focus();
+      }
+    }
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [settingsOpen]);
 
   useEffect(() => {
     if (mode === "chat" && hasConversation) bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -193,6 +219,10 @@ export default function App() {
     input.style.height = "";
     input.style.height = `${Math.min(160, Math.max(input.offsetHeight, input.scrollHeight))}px`;
   }, [draft, hasConversation, mode]);
+
+  useEffect(() => {
+    if (busy) inputRef.current?.focus();
+  }, [busy]);
 
   useEffect(() => () => requestRef.current?.abort(), []);
 
@@ -224,9 +254,10 @@ export default function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          messages: nextMessages.map(({ role, content: text, analysis }) => (
-            analysis?.sql ? { role, content: text, sql: analysis.sql } : { role, content: text }
-          )),
+          messages: nextMessages.flatMap(({ role, content: text, analysis, interrupted }) => {
+            const message = analysis?.sql ? { role, content: text, sql: analysis.sql } : { role, content: text };
+            return interrupted ? [message, { role: "assistant", content: interrupted }] : [message];
+          }),
         }),
         signal: controller.signal,
       });
@@ -236,16 +267,16 @@ export default function App() {
       }
       setMessages([...nextMessages, { role: "assistant", content: payload.reply, analysis: payload.analysis ?? null }]);
     } catch (failure) {
-      setDraft(content);
-      setError(failure.name === "AbortError"
-        ? "送信を中止しました。質問を編集して再送信できます。"
-        : failure instanceof TypeError
-          ? "サーバーに接続できませんでした。バックエンドの起動やネットワークを確認して再送信してください。"
+      const cancelled = failure.name === "AbortError";
+      setMessages([...messages, { role: "user", content, interrupted: cancelled ? "回答は中止されました。" : "エラーのため回答はありません。" }]);
+      if (!cancelled) {
+        setError(failure instanceof TypeError
+          ? "サーバーに接続できませんでした。バックエンドの起動やネットワークを確認してください。"
           : failure.message);
+      }
     } finally {
       requestRef.current = null;
       setPending(null);
-      inputRef.current?.focus();
     }
   }
 
@@ -272,7 +303,7 @@ export default function App() {
           value={draft}
           rows={1}
           maxLength={4000}
-          disabled={busy || limitReached}
+          disabled={limitReached}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
@@ -282,7 +313,10 @@ export default function App() {
           }}
         />
         {busy ? (
-          <button type="button" className="send-button" aria-label="送信を中止" onClick={() => requestRef.current?.abort()}>
+          <button type="button" className="send-button" aria-label="送信を中止" onClick={(event) => {
+            event.preventDefault();
+            requestRef.current?.abort();
+          }}>
             <Icon name="stop" />
           </button>
         ) : (
@@ -291,7 +325,7 @@ export default function App() {
           </button>
         )}
       </form>
-      {hasConversation && <p className="composer-note">Enterで送信 / Shift + Enterで改行</p>}
+      {hasConversation && <p className="composer-note">{busy ? "回答待ちの間も入力できます。送信は回答後に行えます。" : "Enterで送信 / Shift + Enterで改行"}</p>}
     </div>
   );
 
@@ -318,13 +352,9 @@ export default function App() {
             <Icon name="newChat" />
             <span>新しい会話</span>
           </button>
-          <button className="sidebar-item" onClick={() => { closeSidebarOnMobile(); setAdminOpen(true); }} title="ナレッジ管理">
-            <Icon name="knowledge" />
-            <span>ナレッジ管理</span>
-          </button>
         </nav>
         <div className="sidebar-bottom">
-          <button ref={settingsButtonRef} className="sidebar-item" onClick={() => { closeSidebarOnMobile(); setSettingsOpen(true); }} aria-label="設定を開く" title="設定">
+          <button ref={settingsButtonRef} className="sidebar-item" onClick={() => setSettingsOpen(!settingsOpen)} aria-label="設定を開く" aria-expanded={settingsOpen} aria-controls="settings-menu" title="設定">
             <Icon name="settings" className="settings-icon" />
             <span>設定</span>
           </button>
@@ -401,7 +431,19 @@ export default function App() {
       </>
       )}
       </div>
-      {settingsOpen && <Settings busy={busy} onReset={resetConversation} onClose={() => setSettingsOpen(false)} triggerRef={settingsButtonRef} />}
+      {settingsOpen && <div id="settings-menu" ref={settingsMenuRef} className="settings-menu" aria-label="設定">
+        <button type="button" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>
+          <Icon name="settings" />
+          {theme === "dark" ? "ライトモードに切り替え" : "ダークモードに切り替え"}
+        </button>
+        <button type="button" onClick={() => { setSettingsOpen(false); closeSidebarOnMobile(); setLoginOpen(true); }}>
+          <Icon name="knowledge" />ナレッジ管理
+        </button>
+      </div>}
+      {loginOpen && <AdminLogin triggerRef={settingsButtonRef} onClose={() => setLoginOpen(false)} onLogin={() => {
+        setLoginOpen(false);
+        setAdminOpen(true);
+      }} />}
     </div>
   );
 }

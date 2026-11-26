@@ -1,4 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import WorldMap from "./WorldMap.jsx";
+import ModelMap from "./ModelMap.jsx";
+import PriceMap from "./PriceMap.jsx";
+import HitList from "./HitList.jsx";
+import { orderTrellisColumns } from "./trellis.js";
 import {
   Bar,
   BarChart,
@@ -394,7 +399,278 @@ function MarimekkoChart({ analysis }) {
 
 function ChartView({ analysis }) {
   if (analysis.chart.type === "marimekko") return <MarimekkoChart analysis={analysis} />;
+  if (analysis.chart.type === "heatmap") return <HeatmapChart analysis={analysis} />;
+  if (analysis.chart.type === "trellis") return <TrellisChart analysis={analysis} />;
+  if (analysis.chart.type === "map") return <WorldMap analysis={analysis} palette={palette} formatValue={formatValue} zoomLevels={zoomLevels} />;
+  if (analysis.chart.type === "model_map") return <ModelMap analysis={analysis} />;
+  if (analysis.chart.type === "price_map") return <PriceMap analysis={analysis} />;
+  if (analysis.chart.type === "hit_list") return <HitList analysis={analysis} />;
   return <RechartsView analysis={analysis} />;
+}
+
+function buildTrellis(analysis) {
+  const { columns, rows, chart } = analysis;
+  const x = columns.indexOf(chart.x);
+  const facetRow = columns.indexOf(chart.facet_row);
+  const series = columns.indexOf(chart.series);
+  const value = columns.indexOf(chart.y);
+  const totalRow = columns.findIndex((column) => column.toLowerCase() === "__trellis_total_row");
+  const totalColumn = columns.findIndex((column) => column.toLowerCase() === "__trellis_total_column");
+  const columnNames = new Map();
+  const rowNames = new Map();
+  const seriesNames = new Map();
+  const cells = new Map();
+  let minimum = 0;
+  let maximum = chart.y_format === "percent" ? 100 : 0;
+  for (const row of rows) {
+    const rowFlag = Number(row[totalRow]);
+    const columnFlag = Number(row[totalColumn]);
+    const seriesKey = JSON.stringify(row[series]);
+    if (!rowFlag) rowNames.set(JSON.stringify(row[facetRow]), row[facetRow]);
+    if (!columnFlag) columnNames.set(JSON.stringify(row[x]), row[x]);
+    seriesNames.set(seriesKey, row[series]);
+    const cellKey = JSON.stringify([row[facetRow], row[x], rowFlag, columnFlag]);
+    if (!cells.has(cellKey)) cells.set(cellKey, new Map());
+    cells.get(cellKey).set(seriesKey, row[value]);
+    if (typeof row[value] === "number") {
+      minimum = Math.min(minimum, row[value]);
+      maximum = Math.max(maximum, row[value]);
+    }
+  }
+  if (minimum === maximum) maximum = minimum + 1;
+  const seriesList = [...seriesNames].map(([key, name], index) => ({
+    key,
+    name,
+    color: index < palette.length ? palette[index] : `hsl(${(index * 137.508) % 360} 65% 45%)`,
+  }));
+  return { columnNames: orderTrellisColumns([...columnNames], chart.x_order), rowNames: [...rowNames], seriesList, cells, minimum, maximum };
+}
+
+function TrellisViewport({ analysis, data, expanded = false, onExpand }) {
+  const scrollRef = useRef(null);
+  const [availableWidth, setAvailableWidth] = useState(720);
+  const [availableHeight, setAvailableHeight] = useState(380);
+  const [zoom, setZoom] = useState(1);
+  const [fitToView, setFitToView] = useState(false);
+  const { columnNames, rowNames, seriesList, cells, minimum, maximum } = data;
+  const labelWidth = Math.max(...[minimum, maximum].map((value) => formatValue(value, analysis.chart.y_format).length * 6.5 + 2));
+  const slotWidth = Math.max(32, labelWidth);
+  const cellWidth = Math.max(180, 24 + seriesList.length * slotWidth);
+  const width = 128 + (columnNames.length + 1) * cellWidth;
+  const height = 44 + (rowNames.length + 1) * 140;
+  const scale = fitToView ? Math.min(1, availableWidth / width, availableHeight / height) : zoom;
+  const label = (value) => value === null ? "（不明）" : String(value);
+
+  useEffect(() => {
+    const observer = new ResizeObserver(([entry]) => {
+      setAvailableWidth(Math.max(1, Math.floor(entry.contentRect.width)));
+      setAvailableHeight(Math.max(1, Math.floor(entry.contentRect.height)));
+    });
+    observer.observe(scrollRef.current);
+    return () => observer.disconnect();
+  }, []);
+
+  function changeZoom(direction) {
+    setFitToView(false);
+    const next = direction < 0
+      ? [...zoomLevels].reverse().find((level) => level < scale - 0.0001) ?? Math.max(0.05, scale * 0.75)
+      : zoomLevels.find((level) => level > scale + 0.0001) ?? zoomLevels.at(-1);
+    setZoom(next);
+  }
+
+  function showWholeChart() {
+    setFitToView(true);
+    scrollRef.current.scrollLeft = 0;
+    scrollRef.current.scrollTop = 0;
+  }
+
+  function cell(rowName, columnName, rowFlag, columnFlag, key) {
+    const values = cells.get(JSON.stringify([rowName, columnName, rowFlag, columnFlag]));
+    if (!values) return <td key={key} className="trellis-empty">—</td>;
+    const yPosition = (value) => 20 + (maximum - value) / (maximum - minimum) * 86;
+    const baseline = yPosition(0);
+    return (
+      <td key={key}>
+        <svg width={cellWidth} height="130" viewBox={`0 0 ${cellWidth} 130`} role="img"
+          aria-label={`${rowFlag ? "行合計" : label(rowName)}・${columnFlag ? "列合計" : label(columnName)}`}>
+          <line x1="8" x2={cellWidth - 8} y1={baseline} y2={baseline} stroke="#7b8495" />
+          {seriesList.map((item, index) => {
+            const value = values.get(item.key);
+            const x = 12 + index * slotWidth;
+            const center = x + slotWidth / 2;
+            if (typeof value !== "number") {
+              return <text key={item.key} x={center} y={baseline - 4} textAnchor="middle" fontSize="11">—</text>;
+            }
+            const y = yPosition(value);
+            const textY = value < 0 ? Math.min(126, y + 13) : Math.max(12, y - 4);
+            return (
+              <g key={item.key}>
+                <title>{`${label(item.name)}: ${formatValue(value, analysis.chart.y_format)}`}</title>
+                <rect x={center - 12} y={Math.min(y, baseline)} width="24" height={Math.abs(baseline - y)} fill={item.color} />
+                <text x={center} y={textY} textAnchor="middle" fontSize="11" fill="#19253e">
+                  {formatValue(value, analysis.chart.y_format)}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </td>
+    );
+  }
+
+  return (
+    <div className="trellis">
+      <p className="heatmap-context">{analysis.chart.context}</p>
+      <ul className="marimekko-legend trellis-legend" aria-label={`${analysis.chart.series}の凡例`}>
+        {seriesList.map((item) => <li key={item.key}><i style={{ background: item.color }} />{label(item.name)}</li>)}
+      </ul>
+      <div className="chart-viewport-toolbar">
+        <div className="marimekko-controls" aria-label="グラフの表示倍率">
+          <button type="button" className={`marimekko-fit ${fitToView ? "active" : ""}`} aria-pressed={fitToView} onClick={showWholeChart}>全体を表示</button>
+          <button type="button" aria-label="グラフを縮小" disabled={scale <= 0.05} onClick={() => changeZoom(-1)}>−</button>
+          <span className="marimekko-zoom-value" aria-live="polite">{Math.round(scale * 100)}%</span>
+          <button type="button" aria-label="グラフを拡大" disabled={scale >= 2} onClick={() => changeZoom(1)}>＋</button>
+          {!expanded && <button type="button" className="marimekko-expand" onClick={onExpand}>拡大して見る</button>}
+        </div>
+      </div>
+      <div className="chart-viewport-scroll trellis-scroll" ref={scrollRef} tabIndex={0} role="region"
+        aria-label="トレリスチャート。左右・上下にスクロールできます。">
+        <div className="chart-viewport-canvas" style={{ width: width * scale, height: height * scale }}>
+          <div className="chart-viewport-content" style={{ width, height, transform: `scale(${scale})` }}>
+            <table className="trellis-table" style={{ width }}>
+              <colgroup><col style={{ width: 128 }} />{[...columnNames, ["total", null]].map(([key]) => <col key={key} style={{ width: cellWidth }} />)}</colgroup>
+              <thead><tr>
+                <th scope="col">{analysis.chart.facet_row} ＼ {analysis.chart.x}</th>
+                {columnNames.map(([key, name]) => <th scope="col" key={key}>{label(name)}</th>)}
+                <th scope="col">合計</th>
+              </tr></thead>
+              <tbody>
+                {rowNames.map(([key, name]) => (
+                  <tr key={key}>
+                    <th scope="row">{label(name)}</th>
+                    {columnNames.map(([columnKey, column]) => cell(name, column, 0, 0, columnKey))}
+                    {cell(name, null, 0, 1)}
+                  </tr>
+                ))}
+                <tr>
+                  <th scope="row">合計</th>
+                  {columnNames.map(([key, name]) => cell(null, name, 1, 0, key))}
+                  {cell(null, null, 1, 1)}
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <p className="heatmap-legend">すべての棒は共通の尺度（{formatValue(minimum, analysis.chart.y_format)}〜{formatValue(maximum, analysis.chart.y_format)}）。「—」はデータなし。</p>
+    </div>
+  );
+}
+
+function TrellisChart({ analysis }) {
+  const dialogRef = useRef(null);
+  const [expanded, setExpanded] = useState(false);
+  const data = useMemo(() => buildTrellis(analysis), [analysis]);
+  function openDialog() {
+    setExpanded(true);
+    dialogRef.current?.showModal();
+  }
+  return (
+    <>
+      <TrellisViewport analysis={analysis} data={data} onExpand={openDialog} />
+      <dialog className="chart-dialog" ref={dialogRef} aria-label={`${analysis.title}の拡大表示`} onClose={() => setExpanded(false)}>
+        <div className="chart-dialog-header">
+          <h2>{analysis.title}</h2>
+          <button type="button" className="marimekko-expand" onClick={() => dialogRef.current?.close()}>閉じる</button>
+        </div>
+        {expanded && <TrellisViewport analysis={analysis} data={data} expanded />}
+      </dialog>
+    </>
+  );
+}
+
+function HeatmapChart({ analysis }) {
+  const { columns, rows, chart } = analysis;
+  const indices = {
+    x: columns.indexOf(chart.x),
+    row: columns.indexOf(chart.series),
+    value: columns.indexOf(chart.y),
+    change: columns.indexOf(chart.change),
+    totalRow: columns.findIndex((column) => column.toLowerCase() === "__heatmap_total_row"),
+    totalColumn: columns.findIndex((column) => column.toLowerCase() === "__heatmap_total_column"),
+  };
+  const rowNames = new Map();
+  const columnNames = new Map();
+  const cells = new Map();
+  const key = (row, column, totalRow, totalColumn) => JSON.stringify([row, column, totalRow, totalColumn]);
+  let maxColorValue = 0;
+  for (const row of rows) {
+    const totalRow = Number(row[indices.totalRow]);
+    const totalColumn = Number(row[indices.totalColumn]);
+    const rowName = row[indices.row];
+    const columnName = row[indices.x];
+    if (!totalRow) rowNames.set(JSON.stringify(rowName), rowName);
+    if (!totalColumn) columnNames.set(JSON.stringify(columnName), columnName);
+    cells.set(key(rowName, columnName, totalRow, totalColumn), row);
+    const colorValue = row[chart.color_mode === "change" ? indices.change : indices.value];
+    if (!totalRow && !totalColumn && typeof colorValue === "number") maxColorValue = Math.max(maxColorValue, Math.abs(colorValue));
+  }
+  const label = (value) => value === null ? "（不明）" : String(value);
+  const changeText = (value) => {
+    if (typeof value !== "number") return "—";
+    const rounded = Math.abs(value) < 0.05 ? 0 : value;
+    return `${rounded > 0 ? "+" : ""}${numberFormat.format(rounded)}${chart.change_format === "point" ? "pt" : "%"}`;
+  };
+  const cell = (rowName, columnName, totalRow, totalColumn, cellKey) => {
+    const values = cells.get(key(rowName, columnName, totalRow, totalColumn));
+    const value = values?.[indices.value];
+    const change = values?.[indices.change];
+    const colorValue = chart.color_mode === "change" ? change : value;
+    const intensity = typeof colorValue === "number" && maxColorValue > 0 ? Math.min(Math.abs(colorValue) / maxColorValue, 1) * 0.48 : 0;
+    const backgroundColor = intensity ? `rgba(${colorValue > 0 ? "30, 120, 230" : "225, 75, 65"}, ${intensity})` : undefined;
+    return (
+      <td key={cellKey} style={{ backgroundColor }} className={totalRow || totalColumn ? "heatmap-total" : undefined}>
+        <span>{typeof value === "number" ? formatValue(value, chart.y_format) : "—"}</span>
+        {chart.color_mode === "change" && <span className="heatmap-change">{changeText(change)}</span>}
+      </td>
+    );
+  };
+  return (
+    <div className="heatmap">
+      <p className="heatmap-context">{chart.context}</p>
+      <div className="heatmap-scroll" tabIndex={0} role="region" aria-label={`${analysis.title}のヒートマップ`}>
+        <table className="heatmap-table">
+          <thead>
+            <tr>
+              <th scope="col">{chart.series} ＼ {chart.x}</th>
+              {[...columnNames].map(([id, name]) => <th scope="col" key={id}>{label(name)}</th>)}
+              <th scope="col">合計</th>
+            </tr>
+          </thead>
+          <tbody>
+            {[...rowNames].map(([id, name]) => (
+              <tr key={id}>
+                <th scope="row">{label(name)}</th>
+                {[...columnNames].map(([columnId, column]) => cell(name, column, 0, 0, columnId))}
+                {cell(name, null, 0, 1)}
+              </tr>
+            ))}
+            <tr>
+              <th scope="row">合計</th>
+              {[...columnNames].map(([id, name]) => cell(null, name, 1, 0, id))}
+              {cell(null, null, 1, 1)}
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p className="heatmap-legend">
+        {chart.color_mode === "change"
+          ? "赤：減少　白：変化なし／算出不可　青：増加。色の濃さは区分別セルの最大増減幅を基準とします。"
+          : "青：値が大きいほど濃く表示。色の濃さは区分別セルの最大値を基準とします。"}
+        数値がない場合は「—」。
+      </p>
+    </div>
+  );
 }
 
 function RechartsViewport({ data, renderChart, axisCategories = true, expanded = false, onExpand }) {
@@ -606,7 +882,9 @@ function downloadCsv(analysis) {
 }
 
 export default function AnalysisResult({ analysis }) {
-  const hasChart = analysis.chart.type !== "table" && analysis.rows.length > 0;
+  const hasChart = analysis.chart.type === "hit_list"
+    ? Boolean(analysis.chart.hit_periods?.length)
+    : analysis.chart.type !== "table" && analysis.rows.length > 0;
   const tableRows = analysis.rows.slice(0, maxTableRows);
   const table = (
     <div className="data-table-wrap">

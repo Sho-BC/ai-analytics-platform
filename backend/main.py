@@ -1,5 +1,6 @@
 ﻿import json
 import logging
+import math
 import os
 import re
 from contextlib import asynccontextmanager
@@ -20,6 +21,8 @@ from knowledge_admin import (
     DatabricksKnowledgeAdmin,
     KnowledgeAdminError,
 )
+from price_map import RESULT_COLUMNS as PRICE_MAP_COLUMNS, prepare_price_map
+from hit_list import RESULT_COLUMNS as HIT_LIST_COLUMNS, prepare_hit_list
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_ENV = PROJECT_ROOT / "backend" / ".env"
@@ -44,7 +47,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="GSM Market Analysis Chat API", lifespan=lifespan)
 
-CHART_TYPES = ("bar", "stacked_bar", "stacked_bar_100", "line", "pie", "donut", "marimekko", "table")
+CHART_TYPES = ("bar", "stacked_bar", "stacked_bar_100", "line", "pie", "donut", "marimekko", "heatmap", "trellis", "map", "model_map", "price_map", "hit_list", "table")
 MAX_SUMMARY_CHARS = 60000
 
 PLANNER_PROMPT = """あなたはGSM 市場分析AIです。ユーザーの質問を、{engine}で実行するSQLに変換するアナリストです。
@@ -88,11 +91,25 @@ PLANNER_PROMPT = """あなたはGSM 市場分析AIです。ユーザーの質問
   "sql": "action=queryのときの{engine}のSQL（SELECT文1つ）",
   "title": "グラフ・表のタイトル（日本語、条件がわかるように）",
   "chart": {{
-    "type": "bar | stacked_bar | stacked_bar_100 | line | pie | donut | marimekko | table",
+    "type": "bar | stacked_bar | stacked_bar_100 | line | pie | donut | marimekko | heatmap | trellis | map | model_map | price_map | hit_list | table",
     "x": "X軸（カテゴリ・期間）の列名",
     "y": "値の列名",
     "series": "系列（凡例）の列名。不要ならnull",
-    "y_format": "number または percent"
+    "facet_row": "trellisの行区分の列名。それ以外はnull",
+    "x_order": "trellisの横軸が価格帯ならprice_asc、価格の高い順の指定ならprice_desc、その他の明示的な順序指定ならresult。それ以外はnull",
+    "location": "mapの国・地域名（LOCATION）の列名。それ以外はnull",
+    "map_mode": "mapの表示（bubble または pie）。それ以外はnull",
+    "slice": "mapのpieの内訳の実数列。それ以外はnull",
+    "row_dimensions": "model_mapの行区分の列名の配列。外側から順。それ以外はnull",
+    "column_dimensions": "model_mapの列区分の列名の配列。外側から順。それ以外はnull",
+    "model": "model_mapのセル内に並べるモデル名の列。それ以外はnull",
+    "rank_by": "hit_listのランキング指標（units または value）。それ以外はnull",
+    "rank_limit": "hit_listの表示順位。指定がなければ10。それ以外はnull",
+    "y_format": "number または percent",
+    "color_mode": "heatmapの色の対象（value または change）",
+    "change": "増減表示が必要なheatmapの増減値の列名。それ以外はnull",
+    "change_format": "増減表示時の単位（point または percent）、それ以外はnull",
+    "context": "heatmap・trellis・map・model_map・price_map・hit_listの集計条件、該当する場合は分母・比較期間・色の意味を日本語で明記。それ以外はnull"
   }}
 }}
 
@@ -105,10 +122,45 @@ PLANNER_PROMPT = """あなたはGSM 市場分析AIです。ユーザーの質問
 - SQLは読み取り専用のSELECT（WITH可）1文のみ。テーブルはスキーマに記載のものだけを使う。
 - 列には英数字とアンダースコアの別名を付ける（例: month, brand, units, share_pct）。
 - 結果はグラフ用の縦持ち（x列・series列・y列）にし、ORDER BYで表示順を指定する。期間は時系列順にする。
+- インチ帯・画面サイズを上から下に並べる行区分に使う場合、指定がなければ大きいサイズを上にし、不明区分を最後にする。数値のサイズは降順、文字列のインチ帯は先頭の数値を抽出して数値の降順とし、文字列の辞書順では並べない。ヒートマップ、トレリス、モデルマップなどの行区分に適用する。ユーザーが並び順を指定した場合はそれを優先する。横軸や積み上げ系列の順序はこのルールでは変更しない。
+- 金額・ASP・金額ベースのシェアや順位・価格帯は、指定がなければ現地通貨を使用する。会話または質問で米ドル・円・ユーロを指定された場合は、それぞれ VALUE_IN_USD / VALUE_IN_JPY / VALUE_IN_EUR と対応する PRICE_RANGE_IN_USD / PRICE_RANGE_IN_JPY / PRICE_RANGE_IN_EUR を使用し、表示する通貨を明記する。各行の換算済み金額を集計し、集計後に単一の為替レートを掛けない。指定された通貨が対象スキーマで利用できない場合や、それ以外の通貨を指定された場合は代用せず action=reply で説明する。現地通貨が異なる国を金額やASPで合算・比較する場合は、共通通貨の指定を聞き返す。数量のみの分析には通貨を求めない。
 - y_formatは、シェアなど0〜100のパーセント値ならpercent、それ以外はnumber。
 - 円グラフの指定は pie（innerRadius=0）、ドーナツグラフの指定は donut（innerRadius>0）とする。
 - 「マリメッコチャート」「カーペットチャート」「メッコチャート」「モザイクチャート」はすべて marimekko。
   x = 列（幅）にする区分、series = 列内で積み上げる区分、y = 数量または金額の実数（シェアではない）にする。
+- ヒートマップは heatmap。x = 列区分、series = 行区分、y = セルに表示する値。
+  増減を求められた場合は color_mode=change、change = 増減の数値列、change_format はシェア差なら point、変化率なら percent。
+  増減を求められない場合は color_mode=value、changeとchange_formatはnull。yの値の大きさを青の濃淡で示す。
+  SQL結果には整数0/1の __heatmap_total_row と __heatmap_total_column を含める。
+  それぞれ行区分全体・列区分全体の合計なら1、通常区分なら0。両方1は総合計。合計対象の区分列はNULLにする。
+  各セル・各行合計・各列合計・総合計を元データから集計する。シェアや変化率を合算しない。
+  増減を求められ比較期間が質問・会話から判断できない場合は前月比か前年比などを聞き返す。contextに集計期間・指標、該当する場合は比較期・分母、色が示す指標を記載する。
+- トレリスチャート、スモールマルチプルは trellis。x = 列区分、facet_row = 行区分、series = 各セル内の棒の区分、y = 棒の値。
+  横軸が価格帯なら指定がなければ価格の低い順に左から並べ、chart.x_order=price_ascとする。高い順の指定はprice_desc、それ以外の明示的な並び順指定はSQLで指定してresultとする。価格帯以外はx_order=null。価格帯のアルファベットコードは価格の高い順なので、昇順と間違えない。
+  SQLは区分の組み合わせと系列ごとに1行の縦持ちとし、整数0/1の __trellis_total_row と __trellis_total_column を返す。
+  それぞれ行区分全体・列区分全体の合計なら1、通常区分なら0。両方1は総合計。合計対象の区分列はNULLにする。
+  すべての行・列・総合計を各系列について元データから算出する。シェアや率を単純に合算・平均しない。
+  系列はユーザーが限定しない限り省略せずすべて返す。シェアの分母は系列を絞り込む前に計算し、ユーザー指定の条件を優先する。
+  contextに集計期間・指標・系列・シェアの分母を記載する。行・列・系列・指標はユーザーの指定に従う。
+- 世界地図上のバブル・円グラフは map。x = 地図上で集計する国・地域（LOCATION）または広域（AREA）の列、location = 各グループに属する国・地域（LOCATION）の列。
+  y = グループ全体のバブルの大きさを決める非負の値。国別ではxとlocationは同じ列でよい。広域はその地域に属するすべてのLOCATIONを行として含める。
+  バブルのみなら map_mode=bubble、seriesとsliceはnull。円グラフの内訳を求められたら map_mode=pie、series = 内訳の列、slice = その内訳の非負の実数列。
+  pieのyは内訳を絞り込む前の全体、sliceは各内訳の実数。割合ではなく数量・金額のような加算可能な値を使う。各円のシェアは画面でslice / yから計算する。
+  内訳を限定した場合も、選択した内訳のない地域を除外せず、内訳0の行で全体の値を残す。
+  地域に複数国がある場合、グループ全体のyと各seriesのsliceを各国の行に同じ値で繰り返す。国・地域や内訳の組み合わせにつき1行とする。
+  質問・履歴で国別か広域別か判断できない場合は聞き返す。contextに対象・期間・指標・通貨・内訳の分母と国名が地図に対応しない場合がある旨を記す。
+- モデルマップは model_map。row_dimensions と column_dimensions に行・列の区分列を外側から順に配列で指定し、modelにはセルに並べる型番の列、yには型番に添える数値列を指定する。モデル名だけを求められた場合はyをnullとする。
+  指定がない場合の標準は行がサイズ帯・パネル、列が価格帯・ブランド、数値が販売数量。対象・期間・通貨など不明な条件は必要に応じて聞き返す。行・列の区分と数値はユーザーの指定を優先する。
+  SQLは行区分・列区分・型番の組み合わせにつき1行の縦持ちとし、同じ組み合わせの値は元データから集計する。指定のない上位件数の制限や、型番・不明値の無断除外をしない。数値が未計算の場合はNULLを返す。
+  contextに対象、期間、指標、価格帯の通貨、型番以外の集約区分を含む場合はその旨を記載する。
+- 「PriceMap」「プライスマップ」は固定形式の price_map。国は必ず1つ指定し、国や期間、粒度が不明なら聞き返す。現地通貨を標準とし、通貨が指定されたら指定通貨のモデル平均ASPと価格帯を使う。ブランドごとにモデル・ASP・数量・市場全体に対する数量シェア・金額シェア・パネルを表示する。
+  SQLは価格帯判定用のラベル、市場全体の合計、ブランド・モデル・パネル別集計を1つの結果で返す。結果列は record_type, country, currency, price_band, brand, model, panel, units, value とする。
+  record_typeはラベル行が'band'、市場全体の合計が'market'、モデル集計が'model'。band行には対象国の全収録期間の指定通貨に対応するPRICE_RANGE列を返す。market行はブランドを絞り込む前の対象国・期間・その他指定条件の市場全体。model行だけに表示ブランドなどの条件を適用し、1ブランド・モデル・パネルにつき1行とする。
+  unitsとvalueはそれぞれSUM(UNITS)と指定通貨のVALUE列の合計。指定通貨を使う場合currencyには現地通貨コードでなく指定通貨コードを返す。必要な金額が一部でもNULLなら、その集計の金額はNULLにする。ASP・シェア・価格帯の割り当てはアプリ側で計算する。price_map.mdのSQL例に従い、国・通貨・列の整合性を保つ。
+- 「ヒットリスト」「売れ筋モデルのランキング」は hit_list。国は必ず1つ指定し、国・期間・粒度・数量か金額かが不明なら聞き返す。rank_byは数量ならunits、売上金額ならvalue。通貨は現地通貨を標準とし、指定があればその通貨を使う。rank_limitは指定がなければ10。同順位はすべて含める。
+  SQLは各期間の市場全体の合計と、ブランド・モデル・パネル・解像度別の全件集計を1つの結果で返す。列は record_type, period, country, currency, brand, model, panel, resolution, units, value とする。
+  record_typeは市場合計が'market'、モデル集計が'model'。periodは時系列順に並ぶ文字列（例: 2026-05）、countryとcurrencyは1国・1通貨。指定通貨を使う場合currencyには現地通貨コードでなく指定通貨コードを返す。unitsとvalueはSUM(UNITS)と指定通貨のVALUE列の合計。必要な金額が一部でもNULLなら、その集計の金額はNULLにする。
+  market行には各期間の市場全体を1行ずつ返す。モデル・ブランド等を表示限定する場合も、その絞り込みはmodel行だけに適用し、市場合計からは除外しない。SQLで上位件数を制限しない。順位、ASP、シェア、上位合計と集約型番の除外はアプリ側で計算する。hit_list.mdの例に従う。
 - 会話の前の分析（SQL）を踏まえた追加の質問には、前のSQLを修正して答える。"""
 
 REPAIR_PROMPT = """前回のSQLの実行でエラーになりました。エラー内容を踏まえてSQLを修正し、同じJSON形式で出力してください。
@@ -122,7 +174,7 @@ SUMMARY_PROMPT = """あなたはGSM 市場分析AIです。SQLの集計結果を
 - SQLで期間を限定しない場合は対象テーブルの「データの収録期間」を使い、絞り込みがないことへの注意書きは書かない。期間を限定する場合や複数テーブルを結合する場合はSQLの集計期間を示し、収録期間と混同しない。
 - 収録期間の最小〜最大は途中の期間がすべて存在する保証ではない。集計期間が特定できない場合は推測しない。
 - 主要なポイントを3〜5個の箇条書きで示す（上位・変化・特徴など）。
-- 数値は集計結果に含まれる値だけを使い、推測や捏造をしない。シェアは小数1桁の%、変化はptで表す。
+- 数値は集計結果に含まれる値だけを使い、推測や捏造をしない。シェアは小数1桁の%、シェアの差はpt、相対変化率は%で表す。
 - グラフと表は画面に別途表示されるので、結果の全表やSQLを再掲しない。
 - 見出しは使わず、簡潔に書く。"""
 
@@ -156,12 +208,41 @@ class ChatRequest(BaseModel):
         return messages
 
 
+class HitListPeriod(BaseModel):
+    period: str
+    units: float | None
+    value: float | None
+    top_units: float | None
+    top_value: float | None
+
+
 class ChartSpec(BaseModel):
-    type: Literal["bar", "stacked_bar", "stacked_bar_100", "line", "pie", "donut", "marimekko", "table"] = "table"
+    type: Literal["bar", "stacked_bar", "stacked_bar_100", "line", "pie", "donut", "marimekko", "heatmap", "trellis", "map", "model_map", "price_map", "hit_list", "table"] = "table"
     x: str | None = None
     y: str | None = None
     series: str | None = None
+    facet_row: str | None = None
+    x_order: Literal["price_asc", "price_desc", "result"] | None = None
+    location: str | None = None
+    map_mode: Literal["bubble", "pie"] | None = None
+    slice: str | None = None
+    row_dimensions: list[str] | None = None
+    column_dimensions: list[str] | None = None
+    model: str | None = None
+    price_bands: list[str] | None = None
+    warnings: list[str] | None = None
+    price_country: str | None = None
+    price_currency: str | None = None
+    rank_by: Literal["units", "value"] | None = None
+    rank_limit: int | None = None
+    hit_periods: list[HitListPeriod] | None = None
+    hit_country: str | None = None
+    hit_currency: str | None = None
     y_format: Literal["number", "percent"] = "number"
+    color_mode: Literal["value", "change"] | None = None
+    change: str | None = None
+    change_format: Literal["point", "percent"] | None = None
+    context: str | None = None
 
 
 class Analysis(BaseModel):
@@ -336,6 +417,246 @@ def normalize_chart(raw: Any, columns: list[str], rows: list[list[Any]]) -> Char
     x, y, series = resolve("x"), resolve("y"), resolve("series")
     if chart_type == "table":
         return ChartSpec(y_format=y_format)
+    if chart_type == "hit_list":
+        if not rows and columns != HIT_LIST_COLUMNS:
+            return ChartSpec(y_format=y_format)
+        rank_by, rank_limit, context = raw.get("rank_by"), raw.get("rank_limit"), raw.get("context")
+        if (columns != HIT_LIST_COLUMNS or rank_by not in ("units", "value")
+                or isinstance(rank_limit, bool) or not isinstance(rank_limit, int) or not 1 <= rank_limit <= 5000
+                or not isinstance(context, str) or not context.strip()):
+            logger.warning("Invalid hit list specification.")
+            raise HTTPException(status_code=502, detail="ヒットリストの指定を確認できませんでした。")
+        return ChartSpec(type="hit_list", rank_by=rank_by, rank_limit=rank_limit, context=context.strip())
+    if chart_type == "price_map":
+        if not rows:
+            return ChartSpec(y_format=y_format)
+        context = raw.get("context")
+        if columns != PRICE_MAP_COLUMNS or not isinstance(context, str) or not context.strip():
+            logger.warning("Invalid price map specification.")
+            raise HTTPException(status_code=502, detail="PriceMapの指定を確認できませんでした。条件を明確にして再送信してください。")
+        return ChartSpec(type="price_map", context=context.strip())
+    if chart_type == "model_map":
+        if not rows:
+            return ChartSpec(y_format=y_format)
+
+        def resolve_dimensions(key: str) -> list[str] | None:
+            values = raw.get(key)
+            if not isinstance(values, list) or not values:
+                return None
+            result = []
+            for value in values:
+                name = lookup.get(value.lower()) if isinstance(value, str) else None
+                if not name:
+                    return None
+                result.append(name)
+            return result
+
+        row_dimensions = resolve_dimensions("row_dimensions")
+        column_dimensions = resolve_dimensions("column_dimensions")
+        model = resolve("model")
+        context = raw.get("context")
+        names = (row_dimensions or []) + (column_dimensions or []) + ([model] if model else []) + ([y] if y else [])
+        if (not row_dimensions or not column_dimensions or not model
+                or (raw.get("y") is not None and not y)
+                or (y and raw.get("y_format") not in ("number", "percent"))
+                or len(names) != len(set(names))
+                or not isinstance(context, str) or not context.strip()):
+            logger.warning("Invalid model map specification.")
+            raise HTTPException(status_code=502, detail="モデルマップの指定を確認できませんでした。条件を明確にして再送信してください。")
+        row_indices = [columns.index(name) for name in row_dimensions]
+        column_indices = [columns.index(name) for name in column_dimensions]
+        model_index = columns.index(model)
+        value_index = columns.index(y) if y else None
+        seen: set[tuple[Any, ...]] = set()
+        row_keys: set[tuple[Any, ...]] = set()
+        column_keys: set[tuple[Any, ...]] = set()
+        for row in rows:
+            row_key = tuple(row[index] for index in row_indices)
+            column_key = tuple(row[index] for index in column_indices)
+            model_name = row[model_index]
+            value = row[value_index] if value_index is not None else None
+            dimensions = (*row_key, *column_key)
+            if (any(isinstance(item, bool) or not isinstance(item, (str, int, float, type(None)))
+                    or (isinstance(item, float) and not math.isfinite(item)) for item in dimensions)
+                    or (model_name is not None and not isinstance(model_name, str))
+                    or (value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                               or not math.isfinite(value)))):
+                logger.warning("Invalid model map result row.")
+                raise HTTPException(status_code=502, detail="モデルマップの集計結果を確認できませんでした。条件を明確にして再送信してください。")
+            key = (*dimensions, model_name)
+            if key in seen:
+                logger.warning("Duplicate model map result row.")
+                raise HTTPException(status_code=502, detail="モデルマップの区分が重複しています。条件を明確にして再送信してください。")
+            seen.add(key)
+            row_keys.add(row_key)
+            column_keys.add(column_key)
+        if len(row_keys) * len(column_keys) > 20000:
+            raise HTTPException(status_code=422, detail="モデルマップの区分が多すぎます。条件を絞って再送信してください。")
+        return ChartSpec(type="model_map", row_dimensions=row_dimensions, column_dimensions=column_dimensions,
+                         model=model, y=y, y_format=y_format, context=context.strip())
+    if chart_type == "map":
+        if not rows:
+            return ChartSpec(y_format=y_format)
+        location = resolve("location")
+        slice_column = resolve("slice")
+        mode = raw.get("map_mode")
+        context = raw.get("context")
+        if (not x or not y or not location or y in (x, location)
+                or mode not in ("bubble", "pie") or raw.get("y_format") not in ("number", "percent")
+                or not isinstance(context, str) or not context.strip()
+                or (mode == "bubble" and (raw.get("series") is not None or raw.get("slice") is not None))
+                or (mode == "pie" and (not series or not slice_column or y_format != "number"
+                                        or len({x, location, y, series, slice_column}) != len({x, location}) + 3))):
+            logger.warning("Invalid map specification.")
+            raise HTTPException(status_code=502, detail="地図の指定を確認できませんでした。条件を明確にして再送信してください。")
+        x_idx, location_idx, y_idx = (columns.index(name) for name in (x, location, y))
+        series_idx = columns.index(series) if series else None
+        slice_idx = columns.index(slice_column) if slice_column else None
+        groups: dict[Any, dict[str, Any]] = {}
+        seen: set[tuple[Any, Any, Any]] = set()
+        for row in rows:
+            group, place, value = row[x_idx], row[location_idx], row[y_idx]
+            part = row[series_idx] if series_idx is not None else None
+            amount = row[slice_idx] if slice_idx is not None else None
+            if (any(item is not None and not isinstance(item, str) for item in (group, place, part))
+                    or isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value < 0
+                    or (slice_idx is not None and (isinstance(amount, bool) or not isinstance(amount, (int, float))
+                                                   or not math.isfinite(amount) or amount < 0))):
+                logger.warning("Invalid map result row.")
+                raise HTTPException(status_code=502, detail="地図の集計結果を確認できませんでした。条件を明確にして再送信してください。")
+            key = (group, place, part)
+            if key in seen:
+                logger.warning("Duplicate map result row.")
+                raise HTTPException(status_code=502, detail="地図の区分が重複しています。条件を明確にして再送信してください。")
+            seen.add(key)
+            entry = groups.setdefault(group, {"total": value, "parts": {}})
+            if not math.isclose(entry["total"], value, rel_tol=1e-8, abs_tol=1e-8):
+                logger.warning("Inconsistent map total.")
+                raise HTTPException(status_code=502, detail="地図の地域別合計が一致しません。条件を明確にして再送信してください。")
+            if slice_idx is not None:
+                previous = entry["parts"].get(part)
+                if previous is not None and not math.isclose(previous, amount, rel_tol=1e-8, abs_tol=1e-8):
+                    logger.warning("Inconsistent map slice.")
+                    raise HTTPException(status_code=502, detail="地図の内訳の集計が一致しません。条件を明確にして再送信してください。")
+                entry["parts"][part] = amount
+        if any(sum(group["parts"].values()) > group["total"] + max(1e-8, abs(group["total"]) * 1e-8)
+               for group in groups.values()):
+            logger.warning("Map slices exceed total.")
+            raise HTTPException(status_code=502, detail="地図の内訳が地域別合計を超えています。条件を明確にして再送信してください。")
+        return ChartSpec(type="map", x=x, y=y, series=series, location=location,
+                         map_mode=mode, slice=slice_column, y_format=y_format, context=context.strip())
+    if chart_type == "trellis":
+        if not rows:
+            return ChartSpec(y_format=y_format)
+        x_order = raw.get("x_order")
+        if x_order is not None and x_order not in ("price_asc", "price_desc", "result"):
+            logger.warning("Invalid trellis column order.")
+            raise HTTPException(status_code=502, detail="トレリスチャートの列の並び順を確認できませんでした。")
+        facet_row = resolve("facet_row")
+        total_row = lookup.get("__trellis_total_row")
+        total_column = lookup.get("__trellis_total_column")
+        context = raw.get("context")
+        if (not x or not y or not series or not facet_row or not total_row or not total_column
+                or len({x, y, series, facet_row, total_row, total_column}) != 6
+                or raw.get("y_format") not in ("number", "percent")
+                or not isinstance(context, str) or not context.strip()):
+            logger.warning("Invalid trellis specification.")
+            raise HTTPException(status_code=502, detail="トレリスチャートの指定を確認できませんでした。条件を明確にして再送信してください。")
+        x_idx, y_idx, series_idx, facet_idx, row_idx, column_idx = (
+            columns.index(name) for name in (x, y, series, facet_row, total_row, total_column)
+        )
+        cells: set[tuple[Any, Any, Any, int, int]] = set()
+        series_values: set[Any] = set()
+        row_values: set[Any] = set()
+        column_values: set[Any] = set()
+        for row in rows:
+            row_flag, column_flag = row[row_idx], row[column_idx]
+            value = row[y_idx]
+            if (row_flag not in (0, 1) or column_flag not in (0, 1)
+                    or (row_flag == 1 and row[facet_idx] is not None)
+                    or (column_flag == 1 and row[x_idx] is not None)
+                    or (value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))))):
+                logger.warning("Invalid trellis result row.")
+                raise HTTPException(status_code=502, detail="トレリスチャートの集計結果を確認できませんでした。条件を明確にして再送信してください。")
+            key = (row[series_idx], row[facet_idx], row[x_idx], int(row_flag), int(column_flag))
+            if key in cells:
+                logger.warning("Duplicate trellis result cell.")
+                raise HTTPException(status_code=502, detail="トレリスチャートの区分が重複しています。条件を明確にして再送信してください。")
+            cells.add(key)
+            series_values.add(row[series_idx])
+            if not row_flag:
+                row_values.add(row[facet_idx])
+            if not column_flag:
+                column_values.add(row[x_idx])
+        required = {(value, None, None, 1, 1) for value in series_values}
+        required.update((series_value, row_value, None, 0, 1)
+                        for series_value, row_value, _, row_flag, _ in cells if not row_flag)
+        required.update((series_value, None, column_value, 1, 0)
+                        for series_value, _, column_value, _, column_flag in cells if not column_flag)
+        if not required.issubset(cells):
+            logger.warning("Trellis result is missing totals.")
+            raise HTTPException(status_code=502, detail="トレリスチャートの合計を取得できませんでした。条件を明確にして再送信してください。")
+        if (len(row_values) + 1) * (len(column_values) + 1) * len(series_values) > 100000:
+            raise HTTPException(status_code=422, detail="トレリスチャートの区分が多すぎます。条件を絞って再送信してください。")
+        return ChartSpec(type="trellis", x=x, y=y, series=series, facet_row=facet_row, x_order=x_order,
+                         y_format=y_format, context=context.strip())
+    if chart_type == "heatmap":
+        if not rows:
+            return ChartSpec(y_format=y_format)
+        change = resolve("change")
+        total_row = lookup.get("__heatmap_total_row")
+        total_column = lookup.get("__heatmap_total_column")
+        change_format = raw.get("change_format")
+        color_mode = raw.get("color_mode")
+        context = raw.get("context")
+        if (
+            not x or not y or not series or not total_row or not total_column
+            or len({x, y, series, total_row, total_column}) != 5
+            or color_mode not in ("value", "change")
+            or (color_mode == "change" and (not change or change in (x, y, series, total_row, total_column)
+                                            or change_format not in ("point", "percent")))
+            or (color_mode == "value" and (raw.get("change") is not None or change_format is not None))
+            or not isinstance(context, str) or not context.strip()
+        ):
+            logger.warning("Invalid heatmap specification.")
+            raise HTTPException(status_code=502, detail="ヒートマップの指定を確認できませんでした。条件を明確にして再送信してください。")
+        x_idx, y_idx, series_idx, row_idx, column_idx = (
+            columns.index(name) for name in (x, y, series, total_row, total_column)
+        )
+        change_idx = columns.index(change) if change else None
+        cells: set[tuple[Any, Any, int, int]] = set()
+        row_values: set[Any] = set()
+        column_values: set[Any] = set()
+        for row in rows:
+            row_flag, column_flag = row[row_idx], row[column_idx]
+            if (
+                row_flag not in (0, 1) or column_flag not in (0, 1)
+                or (row_flag == 1 and row[series_idx] is not None)
+                or (column_flag == 1 and row[x_idx] is not None)
+                or any(value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)))
+                       for value in (row[y_idx], row[change_idx] if change_idx is not None else None))
+                or (color_mode == "value" and row[y_idx] is not None and row[y_idx] < 0)
+            ):
+                logger.warning("Invalid heatmap result row.")
+                raise HTTPException(status_code=502, detail="ヒートマップの集計結果を確認できませんでした。条件を明確にして再送信してください。")
+            key = (row[series_idx], row[x_idx], int(row_flag), int(column_flag))
+            if key in cells:
+                logger.warning("Duplicate heatmap result cell.")
+                raise HTTPException(status_code=502, detail="ヒートマップの区分が重複しています。条件を明確にして再送信してください。")
+            cells.add(key)
+            if not row_flag:
+                row_values.add(row[series_idx])
+            if not column_flag:
+                column_values.add(row[x_idx])
+        required = {(None, None, 1, 1)}
+        required.update((value, None, 0, 1) for value in row_values)
+        required.update((None, value, 1, 0) for value in column_values)
+        if not required.issubset(cells):
+            logger.warning("Heatmap result is missing totals.")
+            raise HTTPException(status_code=502, detail="ヒートマップの合計を取得できませんでした。条件を明確にして再送信してください。")
+        return ChartSpec(type="heatmap", x=x, y=y, series=series, y_format=y_format,
+                         color_mode=color_mode, change=change, change_format=change_format, context=context.strip())
     if not x or not y or x == y or not rows:
         return ChartSpec(y_format=y_format)
     y_index = columns.index(y)
@@ -389,7 +710,12 @@ def summary_input(question: str, title: str, result: dict[str, Any], coverage: s
     if shown < result["row_count"] or result["truncated"]:
         note = f"\n（結果{result['row_count']}行{'以上' if result['truncated'] else ''}のうち先頭{shown}行のみ。全体についての断定は避けること）"
     period = f"データの収録期間:\n{coverage}\n" if coverage else ""
-    return f"質問: {question}\n分析タイトル: {title}\n{period}実行SQL:\n{result['sql']}\n\n集計結果（CSV）:\n" + "\n".join(lines) + note
+    hit_totals = ""
+    if "hit_periods" in result:
+        hit_totals = ("\n各期間の市場全体と表示上位の合計（units=数量、value=金額）:\n"
+                      + json.dumps(result["hit_periods"], ensure_ascii=False)
+                      + "\n注意: " + " / ".join(result["hit_warnings"]) + "\n")
+    return f"質問: {question}\n分析タイトル: {title}\n{period}実行SQL:\n{result['sql']}\n{hit_totals}\n集計結果（CSV）:\n" + "\n".join(lines) + note
 
 
 def run_analysis(client: OpenAI, deployment: str, request: ChatRequest) -> ChatResponse:
@@ -453,9 +779,32 @@ def run_analysis(client: OpenAI, deployment: str, request: ChatRequest) -> ChatR
             ) from retry_error
 
     title = plan.get("title") if isinstance(plan.get("title"), str) and plan["title"].strip() else "分析結果"
-    chart = normalize_chart(plan.get("chart"), result["columns"], result["rows"])
+    chart_plan = plan.get("chart")
+    if isinstance(chart_plan, dict) and chart_plan.get("type") in ("heatmap", "trellis", "map", "model_map", "price_map", "hit_list") and result["truncated"]:
+        raise HTTPException(status_code=422, detail="グラフの結果が上限を超えました。条件を絞って再送信してください。")
+    price_bands, price_warnings = None, None
+    if isinstance(chart_plan, dict) and chart_plan.get("type") == "price_map" and result["rows"]:
+        result, price_bands, price_warnings = prepare_price_map(result)
+    hit_periods, hit_warnings = None, None
+    if isinstance(chart_plan, dict) and chart_plan.get("type") == "hit_list" and result["rows"]:
+        hit_config = normalize_chart(chart_plan, HIT_LIST_COLUMNS, [])
+        assert hit_config.rank_by is not None and hit_config.rank_limit is not None
+        result, hit_periods, hit_warnings = prepare_hit_list(result, hit_config.rank_by, hit_config.rank_limit)
+    if isinstance(chart_plan, dict) and chart_plan.get("type") == "hit_list" and hit_periods is None:
+        chart = ChartSpec()
+    else:
+        chart = normalize_chart(chart_plan, result["columns"], result["rows"])
+    if chart.type == "price_map":
+        chart.price_bands, chart.warnings = price_bands, price_warnings
+        chart.price_country, chart.price_currency = result["price_map_country"], result["price_map_currency"]
+    if chart.type == "hit_list":
+        chart.hit_periods = [HitListPeriod(**period) for period in hit_periods]
+        chart.warnings = hit_warnings
+        chart.hit_country, chart.hit_currency = result["hit_country"], result["hit_currency"]
     question = request.messages[-1].content
-    if result["row_count"] == 0:
+    if chart.type == "hit_list" and result["row_count"] == 0:
+        reply = "条件に該当するランキング対象モデルがありませんでした。市場全体の合計を表示します。"
+    elif result["row_count"] == 0:
         reply = "条件に該当するデータがありませんでした。期間や対象の条件を見直してください。"
     else:
         reply = complete(
