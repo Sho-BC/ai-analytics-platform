@@ -1,25 +1,27 @@
 import { useMemo, useRef, useState } from "react";
 import { buildHitList } from "./hitList.js";
+import { formatInteger } from "./numberFormat.js";
+import { formatNumber, formatPercent, readableText, resolveStyle } from "./chartStyle.js";
 
-const numberFormat = new Intl.NumberFormat("ja-JP", { maximumFractionDigits: 20 });
-const priceFormat = new Intl.NumberFormat("ja-JP", { maximumFractionDigits: 2 });
 const label = (value) => value === null || value === undefined || value === "" ? "（不明）" : String(value);
-const number = (value) => value === null || value === undefined ? "—" : numberFormat.format(value);
-const percent = (value) => value === null || value === undefined ? "—" : `${value.toFixed(1)}%`;
+const number = (value) => value === null || value === undefined ? "—" : formatInteger(value);
 const ratio = (value, total) => value === null || total === null || total === 0 ? null : 100 * value / total;
 
 function HitListTable({ analysis, data, zoom, setZoom, expanded = false, onExpand }) {
   const { chart } = analysis;
   const { indices } = data;
+  const st = resolveStyle(analysis.style);
+  const percent = (value) => value === null || value === undefined ? "—" : formatPercent(value, st);
   function card(row) {
     if (!row) return null;
     const brand = row[indices.brand];
+    const background = data.brandColors.get(JSON.stringify(brand));
     return (
-      <div className="hit-list-card" style={{ backgroundColor: data.brandColors.get(JSON.stringify(brand)) }}>
+      <div className="hit-list-card" style={{ backgroundColor: background, color: readableText(background) }}>
         <div className="hit-list-heading"><strong>{label(brand)}</strong><strong>{label(row[indices.model])}</strong></div>
         <div>数量：{number(row[indices.units])}（{percent(row[indices.unit_share])}）</div>
         <div>金額：{number(row[indices.value])}（{percent(row[indices.value_share])}）</div>
-        <div>ASP：{row[indices.asp] === null ? "—" : priceFormat.format(row[indices.asp])}　／　{label(row[indices.panel])}　／　{label(row[indices.resolution])}</div>
+        <div>ASP：{row[indices.asp] === null ? "—" : formatNumber(row[indices.asp], st, 2)}　／　{label(row[indices.panel])}　／　{label(row[indices.resolution])}</div>
       </div>
     );
   }
@@ -37,8 +39,9 @@ function HitListTable({ analysis, data, zoom, setZoom, expanded = false, onExpan
           {!expanded && <button type="button" className="marimekko-expand" onClick={onExpand}>拡大して見る</button>}
         </div>
       </div>
-      <div className="chart-viewport-scroll hit-list-scroll" role="region" tabIndex={0} aria-label="ヒットリスト。左右・上下にスクロールできます。">
-        <table className="hit-list-table" style={{ fontSize: `${13 * zoom}px` }}>
+      <div className="chart-viewport-scroll hit-list-scroll" role="region" tabIndex={0} aria-label="ヒットリスト。左右・上下にスクロールできます。"
+        style={st.height && !expanded ? { height: st.height } : undefined}>
+        <table className="hit-list-table" style={{ fontSize: `${13 * zoom * st.fontScale}px` }}>
           <thead><tr><th scope="col">表示順</th>{chart.hit_periods.map(({ period }) => <th scope="col" key={period}>{period}</th>)}</tr></thead>
           <tbody>
             {Array.from({ length: data.maxRows }, (_, index) => (

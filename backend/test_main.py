@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from fastapi import FastAPI
@@ -30,6 +30,8 @@ def reply(content: str) -> SimpleNamespace:
 
 
 def plan(**values: object) -> SimpleNamespace:
+    if values.get("action") == "query":
+        values.setdefault("integer_columns", [])
     return reply(json.dumps(values, ensure_ascii=False))
 
 
@@ -42,6 +44,228 @@ def write_sales(path: Path, rows: list[tuple[int, str, int]]) -> None:
         sheet.append([yearmonth, f"{yearmonth // 100}-{yearmonth % 100:02d}", brand, units])
     workbook.save(path)
     workbook.close()
+
+
+class DisplayRoundingTests(unittest.TestCase):
+    def test_rounding_columns_are_validated_against_result_and_percentage(self) -> None:
+        columns = ["brand", "units", "revenue", "asp", "share_pct"]
+        rows = [["SONY", 1.5, 50.5, 33.67, 4.59]]
+        chart = main.ChartSpec(type="bar", x="brand", y="units")
+        self.assertEqual(main.normalize_integer_columns(["UNITS", "revenue"], columns, rows, chart), ["units", "revenue"])
+        for invalid in (None, ["missing"], ["brand"], ["units", "UNITS"]):
+            with self.subTest(invalid=invalid), self.assertRaises(main.HTTPException):
+                main.normalize_integer_columns(invalid, columns, rows, chart)
+        share_chart = main.ChartSpec(type="bar", x="brand", y="share_pct", y_format="percent")
+        with self.assertRaises(main.HTTPException):
+            main.normalize_integer_columns(["share_pct"], columns, rows, share_chart)
+
+    def test_analysis_keeps_raw_values_and_passes_display_columns(self) -> None:
+        sql = "SELECT brand, units, revenue, asp, share_pct FROM tv_monthly"
+        result = {
+            "sql": sql, "columns": ["brand", "units", "revenue", "asp", "share_pct"],
+            "rows": [["SONY", 1.5, 50.5, 33.67, 4.59]], "row_count": 1, "truncated": False,
+        }
+        store = SimpleNamespace(
+            engine="DuckDB", snapshot=lambda: None, schema_text=lambda _: "test schema",
+            coverage_text=lambda _: "", run_query=lambda _sql, _snapshot: result,
+        )
+        ai_plan = json.dumps({
+            "action": "query", "sql": sql, "title": "ブランド別",
+            "integer_columns": ["units", "revenue"],
+            "chart": {"type": "bar", "x": "brand", "y": "units", "y_format": "number"},
+        })
+        request = main.ChatRequest(messages=[main.ChatMessage(role="user", content="ブランド別の数量と金額")])
+        with (
+            patch.object(main, "datastore", store),
+            patch.object(main, "knowledge_admin", SimpleNamespace(is_configured=False)),
+            patch.object(main, "load_knowledge", return_value=""),
+            patch.object(main, "complete", side_effect=[ai_plan, "集計しました。"]) as complete,
+        ):
+            response = main.run_analysis(SimpleNamespace(), "test", request)
+        self.assertIsNotNone(response.analysis)
+        self.assertEqual(response.analysis.integer_columns, ["units", "revenue"])
+        self.assertEqual(response.analysis.rows, result["rows"])
+        messages = complete.call_args_list[1].args[2]
+        self.assertIn("小数第1位で四捨五入", messages[0]["content"])
+        self.assertIn("units, revenue", messages[1]["content"])
+        self.assertIn("units__display,revenue__display", messages[1]["content"])
+        self.assertIn("SONY,1.5,50.5,33.67,4.59,2,51", messages[1]["content"])
+
+    def test_summary_display_values_round_negative_halves_without_changing_rows(self) -> None:
+        result = {
+            "sql": "SELECT 1", "columns": ["units", "revenue", "asp"],
+            "rows": [[-2.5, None, 12.34]], "row_count": 1, "truncated": False,
+        }
+        text = main.summary_input("質問", "分析", result, integer_columns=["units", "revenue"])
+        self.assertIn("-2.5,,12.34,-3,", text)
+        self.assertEqual(result["rows"], [[-2.5, None, 12.34]])
+
+    def test_missing_display_columns_are_reclassified_without_rerunning_query(self) -> None:
+        sql = "SELECT brand, units FROM tv_monthly"
+        result = {
+            "sql": sql, "columns": ["brand", "units"], "rows": [["SONY", 1.5]],
+            "row_count": 1, "truncated": False,
+        }
+        run_query = Mock(return_value=result)
+        store = SimpleNamespace(
+            engine="DuckDB", snapshot=lambda: None, schema_text=lambda _: "test schema",
+            coverage_text=lambda _: "", run_query=run_query,
+        )
+        ai_plan = json.dumps({
+            "action": "query", "sql": sql, "chart": {"type": "bar", "x": "brand", "y": "units"},
+        })
+        request = main.ChatRequest(messages=[main.ChatMessage(role="user", content="ブランド別の数量")])
+        with (
+            patch.object(main, "datastore", store),
+            patch.object(main, "knowledge_admin", SimpleNamespace(is_configured=False)),
+            patch.object(main, "load_knowledge", return_value=""),
+            patch.object(main, "complete", side_effect=[ai_plan, '{"integer_columns":["units"]}', "集計しました。"]) as complete,
+        ):
+            response = main.run_analysis(SimpleNamespace(), "test", request)
+        self.assertEqual(response.analysis.integer_columns, ["units"])
+        self.assertEqual(response.analysis.rows, [["SONY", 1.5]])
+        self.assertEqual(complete.call_count, 3)
+        run_query.assert_called_once_with(sql, None)
+        self.assertIn('["brand", "units"]', complete.call_args_list[1].args[2][-1]["content"])
+
+
+class PriceMapOrderingTests(unittest.TestCase):
+    def test_brand_order_is_preserved_and_invalid_orders_are_rejected(self) -> None:
+        columns = main.PRICE_MAP_COLUMNS
+        rows = [["A. 0 +", "SONY", "S1", "LCD", 10.0, 3.5, 1.0, 1.0]]
+        raw = {"type": "price_map", "context": "日本・月次", "brand_order": [" SONY ", "Panasonic", "SHARP"]}
+        chart = main.normalize_chart(raw, columns, rows)
+        self.assertEqual(chart.brand_order, ["SONY", "Panasonic", "SHARP"])
+        self.assertIsNone(main.normalize_chart({"type": "price_map", "context": "日本"}, columns, rows).brand_order)
+        for invalid in ("SONY", ["SONY", "sony"], [""], [3]):
+            with self.subTest(invalid=invalid), self.assertRaises(main.HTTPException):
+                main.normalize_chart({**raw, "brand_order": invalid}, columns, rows)
+
+    def test_price_map_analysis_keeps_requested_order_and_raw_values(self) -> None:
+        sql = "SELECT * FROM tv_monthly"
+        result = {
+            "sql": sql,
+            "columns": ["record_type", "country", "currency", "price_band", "brand", "model", "panel", "units", "value"],
+            "rows": [
+                ["band", "Japan", "JPY", "A. 0 +", None, None, None, None, None],
+                ["market", "Japan", "JPY", None, None, None, None, 100.0, 10000.0],
+                ["model", "Japan", "JPY", None, "SONY", "S1", "LCD", 5.5, 1000.0],
+                ["model", "Japan", "JPY", None, "OTHER", "O1", "LCD", 4.4, 500.0],
+            ],
+            "row_count": 4,
+            "truncated": False,
+        }
+        store = SimpleNamespace(
+            engine="DuckDB", snapshot=lambda: None, schema_text=lambda _: "test schema",
+            coverage_text=lambda _: "", run_query=lambda _sql, _snapshot: result,
+        )
+        ai_plan = json.dumps({
+            "action": "query", "sql": sql, "title": "PriceMap", "integer_columns": ["units", "value"],
+            "chart": {"type": "price_map", "context": "日本・月次", "brand_order": ["SONY", "PANASONIC"]},
+        })
+        request = main.ChatRequest(messages=[main.ChatMessage(role="user", content="PriceMapの左からSONY、PANASONIC")])
+        with (
+            patch.object(main, "datastore", store),
+            patch.object(main, "knowledge_admin", SimpleNamespace(is_configured=False)),
+            patch.object(main, "load_knowledge", return_value=""),
+            patch.object(main, "complete", side_effect=[ai_plan, "集計しました。"]) as complete,
+        ):
+            response = main.run_analysis(SimpleNamespace(), "test", request)
+        self.assertIsNotNone(response.analysis)
+        self.assertEqual(response.analysis.chart.brand_order, ["SONY", "PANASONIC"])
+        self.assertEqual(response.analysis.integer_columns, ["units"])
+        self.assertEqual({row[1] for row in response.analysis.rows}, {"SONY", "OTHER"})
+        self.assertEqual(next(row[5] for row in response.analysis.rows if row[1] == "SONY"), 5.5)
+        prompt = complete.call_args_list[0].args[2][0]["content"]
+        self.assertIn("順番だけの指定ではSQLでブランドを絞り込まず", prompt)
+
+
+class ChartStyleTests(unittest.TestCase):
+    def test_price_map_band_color_without_running_sql(self) -> None:
+        current = main.ChartStyle(font_scale=1.25)
+        styled, applied = main.apply_style_patch(current, {"price_map_band_color": "#DDEEFF"})
+        self.assertEqual(styled.price_map_band_color, "#ddeeff")
+        self.assertEqual(styled.font_scale, 1.25)
+        self.assertEqual(applied, ["price_map_band_color"])
+
+        invalid, applied = main.apply_style_patch(styled, {"price_map_band_color": "red"})
+        self.assertEqual(invalid, styled)
+        self.assertEqual(applied, [])
+        restored, applied = main.apply_style_patch(styled, {"price_map_band_color": None})
+        self.assertIsNone(restored.price_map_band_color)
+        self.assertEqual(restored.font_scale, 1.25)
+        self.assertEqual(applied, ["price_map_band_color"])
+
+        store = SimpleNamespace(
+            engine="DuckDB", snapshot=lambda: None, schema_text=lambda _: "schema", coverage_text=lambda _: "",
+            run_query=Mock(side_effect=AssertionError("SQL must not run")),
+        )
+        request = main.ChatRequest(
+            messages=[main.ChatMessage(role="user", content="PriceMapの黄色を水色にして")], style=current,
+        )
+        plan = json.dumps({
+            "action": "style", "reply": "水色にしました。", "sql": "",
+            "style": {"price_map_band_color": "#DDEEFF"},
+        })
+        with (
+            patch.object(main, "datastore", store),
+            patch.object(main, "knowledge_admin", SimpleNamespace(is_configured=False)),
+            patch.object(main, "load_knowledge", return_value=""),
+            patch.object(main, "complete", return_value=plan) as complete,
+        ):
+            response = main.run_analysis(SimpleNamespace(), "test", request)
+        self.assertTrue(response.restyle)
+        self.assertIsNone(response.analysis)
+        self.assertEqual(response.style.price_map_band_color, "#ddeeff")
+        self.assertEqual(response.style.font_scale, 1.25)
+        store.run_query.assert_not_called()
+        self.assertIn("price_map_band_color", complete.call_args.args[2][0]["content"])
+
+    def test_style_patch_merges_valid_keys_and_ignores_invalid_ones(self) -> None:
+        current = main.ChartStyle(series_colors={"SONY": "#E5484D", "LG": "#3d5afe"}, font_scale=1.25)
+        style, applied = main.apply_style_patch(current, {
+            "series_colors": {"sony": "#30A46C", "LG": None, "SHARP": "red"},
+            "percent_decimals": 2, "font_scale": 9, "number_decimals": 9, "show_labels": True,
+            "legend": "none", "unknown": 1, "heatmap_positive_color": None,
+        })
+        self.assertEqual(style.series_colors, {"sony": "#30a46c"})
+        self.assertEqual(style.percent_decimals, 2)
+        self.assertEqual(style.font_scale, 1.25)
+        self.assertTrue(style.show_labels)
+        self.assertNotIn("legend", style.model_dump())
+        self.assertEqual(applied, ["series_colors", "percent_decimals", "show_labels", "heatmap_positive_color"])
+
+    def test_style_reset_and_style_only_action_skip_sql(self) -> None:
+        current = main.ChartStyle(palette="pastel", font_scale=1.5)
+        style, applied = main.apply_style_patch(current, {"show_labels": False}, reset=True)
+        self.assertEqual(style.model_dump(exclude_none=True), {"show_labels": False})
+        self.assertEqual(applied, ["reset", "show_labels"])
+        self.assertEqual(main.apply_style_patch(current, "red"), (current, []))
+
+        store = SimpleNamespace(
+            engine="DuckDB", snapshot=lambda: None, schema_text=lambda _: "schema", coverage_text=lambda _: "",
+            run_query=Mock(side_effect=AssertionError("SQL must not run")),
+        )
+        request = main.ChatRequest(
+            messages=[main.ChatMessage(role="user", content="SONYを赤に")], style=current,
+        )
+        plan = json.dumps({"action": "style", "reply": "SONYを赤にしました。", "sql": "", "style": {"series_colors": {"SONY": "#e5484d"}}})
+        invalid = json.dumps({"action": "style", "reply": "変更しました。", "sql": "", "style": {"line_width": 3}})
+        with (
+            patch.object(main, "datastore", store),
+            patch.object(main, "knowledge_admin", SimpleNamespace(is_configured=False)),
+            patch.object(main, "load_knowledge", return_value=""),
+            patch.object(main, "complete", side_effect=[plan, invalid]) as complete,
+        ):
+            response = main.run_analysis(SimpleNamespace(), "test", request)
+            rejected = main.run_analysis(SimpleNamespace(), "test", request)
+        self.assertTrue(response.restyle)
+        self.assertIsNone(response.analysis)
+        self.assertEqual(response.style.series_colors, {"SONY": "#e5484d"})
+        self.assertEqual(response.style.palette, "pastel")
+        self.assertFalse(rejected.restyle)
+        self.assertEqual(rejected.style, current)
+        self.assertIn('"palette": "pastel"', complete.call_args_list[0].args[2][0]["content"])
 
 
 class FrontendServingTests(unittest.TestCase):
@@ -138,7 +362,9 @@ class ChatTests(unittest.TestCase):
             ai = factory.return_value.__enter__.return_value
             ai.chat.completions.create.return_value = plan(action="reply", reply="こんにちは。", sql="")
             response = self.post(messages)
-            self.assertEqual(response.json(), {"reply": "こんにちは。", "analysis": None})
+            self.assertEqual(response.json(), {
+                "reply": "こんにちは。", "analysis": None, "style": main.ChartStyle().model_dump(), "restyle": False,
+            })
             forwarded = ai.chat.completions.create.call_args.kwargs["messages"]
             self.assertIn("SELECT 1", forwarded[2]["content"])
             self.assertEqual(ai.chat.completions.create.call_count, 1)

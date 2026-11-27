@@ -26,6 +26,19 @@ test("groups hierarchical dimensions and keeps all models in their cells", () =>
   assert.equal(result.cells.has(JSON.stringify([["small", "OLED"], ["low", "A"]])), false);
 });
 
+test("keeps the SQL column order when later row groups contain columns missing from earlier ones", () => {
+  const result = buildModelMap({
+    columns: ["size", "price", "brand", "model"],
+    rows: [
+      ["65", "C", "SONY", "A1"], ["65", "A", "SONY", "A2"],
+      ["55", "D", "SHARP", "B0"], ["55", "D", "SONY", "B1"], ["55", "C", "SONY", "B2"], ["55", "B", "SONY", "B3"], ["55", "A", "SONY", "B4"],
+    ],
+    chart: { row_dimensions: ["size"], column_dimensions: ["price", "brand"], model: "model", y: null },
+  });
+  assert.deepEqual(result.columnLeaves, [["D", "SHARP"], ["D", "SONY"], ["C", "SONY"], ["B", "SONY"], ["A", "SONY"]]);
+  assert.deepEqual(result.columnHeaders[0].map(({ value, span }) => [value, span]), [["D", 2], ["C", 1], ["B", 1], ["A", 1]]);
+});
+
 test("supports a single dimension and model names without values", () => {
   const result = buildModelMap({
     columns: ["area", "brand", "model"],

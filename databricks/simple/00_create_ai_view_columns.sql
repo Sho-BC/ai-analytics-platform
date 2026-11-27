@@ -34,7 +34,7 @@ INSERT INTO dbw_gfkpoc_prod_jpe.knowledge.ai_view_columns VALUES
   ('tv_monthly', 18, 'BRAND_ALL', 'STRING', '型番に対応するブランド。TRADEBRAND=小規模・非メジャーブランド', true, current_timestamp(), current_user()),
   ('tv_monthly', 19, 'CURVED', 'STRING', '画面の形状（NOT CURVED / CURVED / BENDABLE）', true, current_timestamp(), current_user()),
   ('tv_monthly', 20, 'RESOLUTION', 'STRING', '画面解像度（2K / 4K / 8K、n.a.=不明）', true, current_timestamp(), current_user()),
-  ('tv_monthly', 21, 'DISPLAY_SIZE', 'DOUBLE', '画面サイズ（インチ）', true, current_timestamp(), current_user()),
+  ('tv_monthly', 21, 'DISPLAY_SIZE', 'STRING', '画面サイズ（インチ）', true, current_timestamp(), current_user()),
   ('tv_monthly', 22, 'REFRESH_RATE', 'STRING', 'リフレッシュレート（例: 120Hz）', true, current_timestamp(), current_user()),
   ('tv_monthly', 23, 'SERIES', 'STRING', '製品シリーズ名称。n.a.=不明', true, current_timestamp(), current_user()),
   ('tv_monthly', 24, 'LINE_UP_YEAR', 'STRING', 'モデルのリリース年。n.a.=不明', true, current_timestamp(), current_user()),

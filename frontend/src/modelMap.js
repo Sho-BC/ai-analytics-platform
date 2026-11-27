@@ -20,6 +20,50 @@ function orderedPaths(paths) {
   return result;
 }
 
+// SQL results are sorted by the row dimensions first, so a column value can first appear in a later row group.
+// Merge the column order observed inside each row group, falling back to first appearance for ties or conflicts.
+function mergeOrders(sequences) {
+  const first = new Map();
+  const after = new Map();
+  const incoming = new Map();
+  for (const sequence of sequences) {
+    sequence.forEach((key, index) => {
+      if (!first.has(key)) {
+        first.set(key, first.size);
+        after.set(key, new Set());
+        incoming.set(key, 0);
+      }
+      if (index > 0 && !after.get(sequence[index - 1]).has(key)) {
+        after.get(sequence[index - 1]).add(key);
+        incoming.set(key, incoming.get(key) + 1);
+      }
+    });
+  }
+  const result = [];
+  const remaining = new Set(first.keys());
+  while (remaining.size) {
+    const ready = [...remaining].filter((key) => incoming.get(key) === 0);
+    const next = (ready.length ? ready : [...remaining]).reduce((a, b) => (first.get(a) <= first.get(b) ? a : b));
+    remaining.delete(next);
+    result.push(next);
+    for (const key of after.get(next)) incoming.set(key, incoming.get(key) - 1);
+  }
+  return result;
+}
+
+function orderedColumnPaths(entries, level = 0) {
+  if (!entries.length || level >= entries[0].path.length) return entries.length ? [entries[0].path.slice(0, level)] : [];
+  const sequences = new Map();
+  for (const { group, path } of entries) {
+    const key = JSON.stringify(path[level]);
+    if (!sequences.has(group)) sequences.set(group, []);
+    const sequence = sequences.get(group);
+    if (!sequence.includes(key)) sequence.push(key);
+  }
+  return mergeOrders([...sequences.values()]).flatMap((key) =>
+    orderedColumnPaths(entries.filter(({ path }) => JSON.stringify(path[level]) === key), level + 1));
+}
+
 function headers(paths, levels) {
   const groups = Array.from({ length: levels }, () => []);
   for (let level = 0; level < levels; level++) {
@@ -41,19 +85,19 @@ export function buildModelMap(analysis) {
   const modelIndex = columns.indexOf(chart.model);
   const valueIndex = chart.y === null ? -1 : columns.indexOf(chart.y);
   const rowPaths = [];
-  const columnPaths = [];
+  const columnEntries = [];
   const cells = new Map();
   for (const row of rows) {
     const rowPath = rowIndices.map((index) => row[index]);
     const columnPath = columnIndices.map((index) => row[index]);
     rowPaths.push(rowPath);
-    columnPaths.push(columnPath);
+    columnEntries.push({ group: JSON.stringify(rowPath), path: columnPath });
     const key = JSON.stringify([rowPath, columnPath]);
     if (!cells.has(key)) cells.set(key, []);
     cells.get(key).push({ model: row[modelIndex], value: valueIndex < 0 ? null : row[valueIndex] });
   }
   const rowLeaves = orderedPaths(rowPaths);
-  const columnLeaves = orderedPaths(columnPaths);
+  const columnLeaves = orderedColumnPaths(columnEntries);
   return {
     rowLeaves,
     columnLeaves,

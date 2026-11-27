@@ -245,12 +245,13 @@ svg { display: block; width: 24px; height: 24px; }
 .heatmap-legend { margin: 8px 0 0 !important; }
 .heatmap-scroll { max-height: 480px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
 .heatmap-scroll:focus-visible { outline: 3px solid #6777ef; outline-offset: 2px; }
-.message-content .heatmap-table { display: table; width: 100%; margin: 0; border-collapse: separate; border-spacing: 0; font-size: 13px; line-height: 1.5; text-align: center; }
-.message-content .heatmap-table th, .message-content .heatmap-table td { min-width: 100px; padding: 10px 12px; border: 0; border-right: 1px solid #edf0f8; border-bottom: 1px solid #edf0f8; text-align: center; }
+.chart-dialog .heatmap-scroll { max-height: min(62vh, 650px); }
+.message-content .heatmap-table { display: table; width: max-content; min-width: 100%; max-width: none; margin: 0; border-collapse: separate; border-spacing: 0; font-size: 13px; line-height: 1.5; text-align: center; }
+.message-content .heatmap-table th, .message-content .heatmap-table td { min-width: 7.7em; padding: .77em .92em; border: 0; border-right: 1px solid #edf0f8; border-bottom: 1px solid #edf0f8; text-align: center; }
 .message-content .heatmap-table th { background: #f5f6fb; font-weight: 600; }
 .heatmap-table thead th { position: sticky; top: 0; z-index: 1; }
 .heatmap-table td span { display: block; font-variant-numeric: tabular-nums; }
-.heatmap-change { font-size: 12px; }
+.heatmap-change { font-size: .92em; }
 .heatmap-total { font-weight: 600; }
 .trellis-legend { max-height: 100px; overflow-y: auto; margin-bottom: 10px; }
 .trellis-scroll { height: 380px; }
@@ -276,7 +277,8 @@ svg { display: block; width: 24px; height: 24px; }
 .message-content .price-map-table th { font-weight: 600; }
 .message-content .price-map-table td.numeric { text-align: right; font-variant-numeric: tabular-nums; }
 .message-content .price-map-table tbody th { background: #fff; }
-.message-content .price-map-table tbody:nth-of-type(even) th, .message-content .price-map-table tbody:nth-of-type(even) td { background: #fffbd9; }
+.message-content .price-map-table tbody:nth-of-type(even) th, .message-content .price-map-table tbody:nth-of-type(even) td { background: var(--price-map-band-color, #fffbd9); }
+.message-content .price-map-table.price-map-custom-band tbody:nth-of-type(even) th, .message-content .price-map-table.price-map-custom-band tbody:nth-of-type(even) td { color: var(--price-map-band-text-color); }
 .hit-list-scroll { height: 380px; }
 .chart-dialog .hit-list-scroll { height: min(62vh, 650px); }
 .message-content .hit-list-table { display: table; width: max-content; max-width: none; margin: 0; border-collapse: separate; border-spacing: .2em; line-height: 1.4; }
@@ -331,8 +333,14 @@ svg { display: block; width: 24px; height: 24px; }
 .chart-dialog .marimekko-scroll, .chart-dialog .chart-viewport-scroll { height: min(62vh, 650px); }
 .chart-caption { margin: 6px 0 0 !important; font-size: 12px; line-height: 1.5; color: var(--muted); }
 .marimekko-tooltip { position: absolute; z-index: 2; display: flex; flex-direction: column; gap: 2px; min-width: 200px; padding: 8px 12px; background: #fff; border: 1px solid #e3e5ea; border-radius: 8px; box-shadow: 0 6px 20px #1c28451a; font-size: 12px; line-height: 1.5; pointer-events: none; }
+.chart-tooltip { padding: 10px; background: #fff; border: 1px solid #e3e5ea; border-radius: 8px; font-size: 12px; line-height: 1.6; white-space: nowrap; }
+.chart-tooltip-label { margin-bottom: 4px; color: #1c2845; }
 .marimekko-legend { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 4px 14px; margin: 0 0 10px; padding: 0; list-style: none; font-size: 12px; line-height: 1.6; color: #3c4d6e; }
 .marimekko-legend i { display: inline-block; width: 8px; height: 8px; margin-right: 5px; border-radius: 50%; }
+.legend-side { display: flex; align-items: flex-start; gap: 12px; }
+.legend-side-main { flex: 1; min-width: 0; }
+.legend-side > .marimekko-legend { flex: 0 0 auto; flex-direction: column; flex-wrap: nowrap; max-width: 180px; max-height: 480px; overflow-y: auto; margin: 0; }
+.heatmap-swatch { display: inline-block; width: 10px; height: 10px; margin: 0 4px -1px 0; border: 1px solid #d9dce3; border-radius: 2px; }
 .analysis-meta { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 10px; font-size: 13px; color: var(--muted); }
 .text-button { border: 0; background: none; padding: 4px 6px; color: var(--accent); font-size: 13px; border-radius: 6px; }
 .text-button:hover { background: #eef0fa; }

@@ -219,13 +219,17 @@ class CsvReplacementNotebookTests(unittest.TestCase):
         tree = ast.parse(cls.source)
         helper_names = {
             "detect_encoding", "sql_name", "sql_text", "value_expression",
-            "raw_cast_error", "configured_cast_error", "stage_query",
+            "raw_cast_error", "configured_cast_error", "stage_query", "target_type",
         }
         helpers = [
             node for node in tree.body
             if isinstance(node, ast.FunctionDef) and node.name in helper_names
         ]
-        cls.helpers = {"codecs": codecs, "re": re}
+        cls.helpers = {
+            "codecs": codecs, "re": re,
+            "MEASURE_PREFIXES": ("UNITS", "VALUE_IN_", "RATE_IN_", "ASP_IN_"),
+            "STRING_COLUMNS": {"DISPLAY_SIZE"},
+        }
         exec(compile(ast.Module(body=helpers, type_ignores=[]), str(cls.path), "exec"), cls.helpers)
 
     def setUp(self):
@@ -282,6 +286,18 @@ class CsvReplacementNotebookTests(unittest.TestCase):
         self.assertTrue(self.evaluate(view_error("value", "DOUBLE", "DECIMAL(5,2)"), "1.234"))
         self.assertFalse(self.evaluate(view_error("value", "DOUBLE", "DECIMAL(5,2)"), "1.2300"))
 
+    def test_target_types_accept_real_measures_and_display_size_labels(self):
+        target = self.helpers["target_type"]
+        raw_error = self.helpers["raw_cast_error"]
+        self.assertEqual(target("ASP_IN_USD", "DECIMAL(19,15)"), "DOUBLE")
+        self.assertEqual(target("UNITS", "DECIMAL(36,16)"), "DOUBLE")
+        self.assertEqual(target("DISPLAY_SIZE", "DECIMAL(21,1)"), "STRING")
+        self.assertEqual(target("YEAR", "INT"), "INT")
+        self.assertTrue(self.evaluate(raw_error("value", "DECIMAL(19,15)"), "1234567.5"))
+        for value in ("1234567.5", "3.3E-9", "0.12345678901234567890123"):
+            self.assertFalse(self.evaluate(raw_error("value", target("ASP_IN_USD", "DECIMAL(19,15)")), value))
+        self.assertIsNone(raw_error("DISPLAY_SIZE", target("DISPLAY_SIZE", "DECIMAL(21,1)")))
+
     def test_stage_preserves_strings_deduplicates_and_leaves_raw_untouched(self):
         self.db.execute('CREATE TABLE input_csv ("YEAR" VARCHAR, "MODEL" VARCHAR, "UNITS" VARCHAR)')
         self.db.executemany(
@@ -299,7 +315,7 @@ class CsvReplacementNotebookTests(unittest.TestCase):
         self.db.execute(sql)
         self.assertEqual(
             self.db.execute('SELECT "YEAR", "MODEL", "UNITS" FROM ready_csv ORDER BY "UNITS"').fetchall(),
-            [(2026, "00123", 1.25), (2026, "n.a.", 2.0)],
+            [(2026, "00123", 1.25), (2026, "00123", 1.25), (2026, "n.a.", 2.0)],
         )
         self.assertEqual(self.db.execute("SELECT marker FROM live_raw").fetchall(), [("original",)])
 

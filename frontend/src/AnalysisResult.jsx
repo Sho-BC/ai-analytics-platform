@@ -3,12 +3,16 @@ import WorldMap from "./WorldMap.jsx";
 import ModelMap from "./ModelMap.jsx";
 import PriceMap from "./PriceMap.jsx";
 import HitList from "./HitList.jsx";
+import WithLegend from "./WithLegend.jsx";
+import { formatInteger, isIntegerColumn } from "./numberFormat.js";
 import { orderTrellisColumns } from "./trellis.js";
+import { colorAssigner, customColor, formatNumber, formatPercent, percentDigits, readableText, resolveStyle, scaledFont } from "./chartStyle.js";
 import {
   Bar,
   BarChart,
   CartesianGrid,
   Cell,
+  LabelList,
   Legend,
   Line,
   LineChart,
@@ -20,11 +24,6 @@ import {
   YAxis,
 } from "recharts";
 
-const palette = [
-  "#3d5afe", "#00a3a3", "#f59e0b", "#e5484d", "#8e4ec6", "#30a46c", "#0091ff", "#f76b15",
-  "#d6409f", "#6e56cf", "#12a594", "#ad7f58", "#5b5bd6", "#e54666", "#46a758", "#978365",
-  "#0d74ce", "#c2298a",
-];
 const otherColor = "#b8bcc6";
 const bandPalette = [
   "#1f2f98", "#e8743b", "#6a1b7a", "#d94fa3", "#7a52c7", "#d6a100", "#c94545", "#1c6e74",
@@ -32,20 +31,37 @@ const bandPalette = [
 ];
 const trailingLabels = new Set(["others", "n.a.", "n/a", "other", "その他"]);
 const maxTableRows = 200;
-const numberFormat = new Intl.NumberFormat("ja-JP", { maximumFractionDigits: 1 });
+const changeFormat = new Intl.NumberFormat("ja-JP", { maximumFractionDigits: 1 });
 const compactFormat = new Intl.NumberFormat("ja-JP", { notation: "compact", maximumFractionDigits: 1 });
 
-function formatValue(value, format) {
+function formatValue(value, format, roundToInteger = false, st = resolveStyle()) {
   if (typeof value !== "number") return value ?? "";
-  return format === "percent" ? `${value.toFixed(1)}%` : numberFormat.format(value);
+  if (format === "percent") return formatPercent(value, st);
+  return roundToInteger ? formatInteger(value) : formatNumber(value, st);
 }
 
-function formatCell(value) {
+function formatCell(value, roundToInteger = false, st = resolveStyle()) {
   if (typeof value !== "number") return value ?? "";
-  return Number.isInteger(value) ? value.toLocaleString("ja-JP") : numberFormat.format(value);
+  if (roundToInteger) return formatInteger(value);
+  return Number.isInteger(value) && st.numberDecimals === null ? value.toLocaleString("ja-JP") : formatNumber(value, st);
 }
 
-function buildChart(columns, rows, chart) {
+// Recharts omits the category label for item tooltips, so read it from the hovered bar's data point.
+function BarTooltip({ active, payload, format, roundToInteger, st }) {
+  if (!active || !payload?.length) return null;
+  return (
+    <div className="chart-tooltip" style={{ fontSize: scaledFont(12, st) }}>
+      <div className="chart-tooltip-label">{payload[0].payload?.x}</div>
+      {payload.map((item) => (
+        <div key={item.dataKey} style={{ color: item.color }}>
+          {item.name} : {formatValue(item.value, format, roundToInteger, st)}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function buildChart(columns, rows, chart, st) {
   const xIndex = columns.indexOf(chart.x);
   const yIndex = columns.indexOf(chart.y);
   const seriesIndex = chart.series ? columns.indexOf(chart.series) : -1;
@@ -64,12 +80,8 @@ function buildChart(columns, rows, chart) {
     const trailing = Number(trailingLabels.has(a.toLowerCase())) - Number(trailingLabels.has(b.toLowerCase()));
     return trailing || totals.get(b) - totals.get(a);
   });
-  let colorIndex = 0;
-  const series = names.map((name, index) => ({
-    key: `s${index}`,
-    name,
-    color: trailingLabels.has(name.toLowerCase()) ? otherColor : palette[colorIndex++ % palette.length],
-  }));
+  const colorFor = colorAssigner(st, { otherColor, isOther: isTrailing });
+  const series = names.map((name, index) => ({ key: `s${index}`, name, color: colorFor(name) }));
   const data = [...points].map(([x, values]) => {
     const point = { x };
     series.forEach(({ key, name }) => { point[key] = values.get(name) ?? 0; });
@@ -94,7 +106,7 @@ function orderNames(names, totals) {
   return [...main, ...names.filter(isTrailing)];
 }
 
-function buildMarimekko(columns, rows, chart) {
+function buildMarimekko(columns, rows, chart, st) {
   const xIndex = columns.indexOf(chart.x);
   const yIndex = columns.indexOf(chart.y);
   const seriesIndex = columns.indexOf(chart.series);
@@ -113,8 +125,8 @@ function buildMarimekko(columns, rows, chart) {
     for (const [name, value] of values) seriesTotals.set(name, (seriesTotals.get(name) ?? 0) + value);
   }
   const seriesNames = orderNames(seriesOrder, seriesTotals);
-  let colorIndex = 0;
-  const colors = new Map(seriesNames.map((name) => [name, isTrailing(name) ? otherColor : palette[colorIndex++ % palette.length]]));
+  const seriesColor = colorAssigner(st, { otherColor, isOther: isTrailing });
+  const colors = new Map(seriesNames.map((name) => [name, seriesColor(name)]));
   const groupTotals = new Map([...groups].map(([name, values]) => [name, [...values.values()].reduce((sum, value) => sum + value, 0)]));
   const groupList = orderNames([...groups.keys()], groupTotals)
     .map((name) => ({ name, values: groups.get(name), total: groupTotals.get(name) }))
@@ -132,10 +144,10 @@ function buildMarimekko(columns, rows, chart) {
       });
   };
   let offset = 0;
-  let bandColorIndex = 0;
+  const bandColorFor = colorAssigner(st, { basePalette: bandPalette, otherColor, isOther: isTrailing });
   const bars = groupList.map((group) => {
     const share = group.total / grandTotal;
-    const bandColor = isTrailing(group.name) ? otherColor : bandPalette[bandColorIndex++ % bandPalette.length];
+    const bandColor = bandColorFor(group.name);
     const bar = { name: group.name, total: group.total, share, start: offset, bandColor, segments: stack(group.values, group.total) };
     offset += share;
     return bar;
@@ -159,7 +171,7 @@ const marimekkoLayout = {
 };
 const zoomLevels = [0.1, 0.15, 0.2, 0.25, 0.33, 0.5, 0.67, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
-function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, onExpand }) {
+function MarimekkoViewport({ analysis, bars, overall, series, st, expanded = false, onExpand }) {
   const frameRef = useRef(null);
   const scrollRef = useRef(null);
   const [availableWidth, setAvailableWidth] = useState(720);
@@ -178,11 +190,18 @@ function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, 
     return () => observer.disconnect();
   }, []);
 
-  const { margin, plotHeight, bandGap, bandHeight, overallWidth, overallGap, minBarWidth } = marimekkoLayout;
-  const percent = (value) => `${(value * 100).toFixed(1)}%`;
-  const labelWidth = (text) => Array.from(text).length * 11 + 12;
+  const { margin, bandGap, overallWidth, overallGap, minBarWidth } = marimekkoLayout;
+  const fs = st.fontScale;
+  const plotHeight = st.height ? Math.max(120, st.height - 80) : marimekkoLayout.plotHeight;
+  const bandHeight = Math.round(marimekkoLayout.bandHeight * Math.max(1, fs));
+  const rowGap = Math.round(22 * Math.max(1, fs));
+  const legendPosition = st.legend ?? "top";
+  const showSegmentLabels = st.showLabels ?? true;
+  const percent = (value) => formatPercent(value * 100, st);
+  const roundToInteger = isIntegerColumn(analysis, analysis.chart.y);
+  const labelWidth = (text) => Array.from(text).length * 11 * fs + 12;
   const minPlotWidth = Math.max(bars.length * minBarWidth, ...bars.map((bar) => labelWidth(`${bar.name} ${percent(bar.share)}`)));
-  const width = Math.max(availableWidth, margin.left + margin.right + overallWidth + overallGap + minPlotWidth);
+  const width = Math.max(st.width ?? availableWidth, margin.left + margin.right + overallWidth + overallGap + minPlotWidth);
   const plotWidth = width - margin.left - margin.right - overallWidth - overallGap;
   const overallX = plotWidth + overallGap;
   const bandY = plotHeight + bandGap;
@@ -199,7 +218,7 @@ function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, 
     labelRows[row] = left + textWidth;
     return [{ bar, text, textWidth, center, left, row }];
   });
-  const height = margin.top + bandY + bandHeight + (labelRows.length ? 10 + labelRows.length * 22 : 4);
+  const height = margin.top + bandY + bandHeight + (labelRows.length ? 10 + labelRows.length * rowGap : 4);
   const scale = fitToView ? Math.min(1, availableWidth / width, availableHeight / height) : zoom;
 
   function track(event, bar, segment) {
@@ -225,8 +244,8 @@ function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, 
             opacity={hover && !active ? 0.75 : 1}
             onMouseMove={(event) => track(event, bar, segment)}
           />
-          {barWidth >= 40 && segmentHeight >= 15 && (
-            <text x={x + barWidth / 2} y={y + segmentHeight / 2} dy="0.35em" textAnchor="middle" fontSize="10" fill="#fff" pointerEvents="none">
+          {showSegmentLabels && barWidth >= 40 * fs && segmentHeight >= 15 * fs && (
+            <text x={x + barWidth / 2} y={y + segmentHeight / 2} dy="0.35em" textAnchor="middle" fontSize={scaledFont(10, st)} fill="#fff" pointerEvents="none">
               {percent(segment.share)}
             </text>
           )}
@@ -253,6 +272,14 @@ function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, 
     }
   }
 
+  const legend = (
+    <ul className="marimekko-legend" style={{ fontSize: scaledFont(12, st) }}>
+      {series.map((item) => (
+        <li key={item.name}><i style={{ background: item.color }} />{item.name}</li>
+      ))}
+    </ul>
+  );
+
   return (
     <div
       className={`marimekko ${expanded ? "marimekko-expanded" : ""}`}
@@ -260,11 +287,7 @@ function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, 
       onMouseLeave={() => setHover(null)}
     >
       <div className="marimekko-toolbar">
-        <ul className="marimekko-legend">
-          {series.map((item) => (
-            <li key={item.name}><i style={{ background: item.color }} />{item.name}</li>
-          ))}
-        </ul>
+        {legendPosition === "top" ? legend : <span />}
         <div className="marimekko-controls" aria-label="グラフの表示倍率">
           <button type="button" className={`marimekko-fit ${fitToView ? "active" : ""}`} aria-pressed={fitToView} onClick={showWholeChart}>
             全体を表示
@@ -275,6 +298,7 @@ function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, 
           {!expanded && <button type="button" className="marimekko-expand" onClick={onExpand}>拡大して見る</button>}
         </div>
       </div>
+      <WithLegend position={legendPosition === "top" ? "none" : legendPosition} legend={legend}>
       <div
         className="marimekko-scroll"
         ref={scrollRef}
@@ -282,6 +306,7 @@ function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, 
         role="region"
         aria-label="カーペットチャート。左右・上下にスクロールできます。"
         onScroll={() => setHover(null)}
+        style={st.height && !expanded ? { height: st.height + 40 } : undefined}
       >
         <svg
           width={width * scale}
@@ -294,7 +319,7 @@ function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, 
             {[0, 0.25, 0.5, 0.75, 1].map((tick) => (
               <g key={tick} transform={`translate(0,${plotHeight * (1 - tick)})`}>
                 <line x2={plotWidth} stroke="#eceef2" />
-                <text x={-8} dy="0.32em" textAnchor="end" fontSize="11" fill="#5f6470">{tick * 100}%</text>
+                <text x={-8} dy="0.32em" textAnchor="end" fontSize={scaledFont(11, st)} fill="#5f6470">{tick * 100}%</text>
               </g>
             ))}
             {bars.map((bar) => {
@@ -316,36 +341,37 @@ function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, 
                     onMouseMove={(event) => track(event, bar, bandHover)}
                   />
                   {fullLabel ? (
-                    <text x={x + barWidth / 2} y={bandY + 16} textAnchor="middle" fontSize="11" fill="#fff" pointerEvents="none">
+                    <text x={x + barWidth / 2} y={bandY + 16 * Math.max(1, fs)} textAnchor="middle" fontSize={scaledFont(11, st)} fill="#fff" pointerEvents="none">
                       {bar.name}
-                      <tspan x={x + barWidth / 2} dy="14">{percent(bar.share)}</tspan>
+                      <tspan x={x + barWidth / 2} dy={14 * Math.max(1, fs)}>{percent(bar.share)}</tspan>
                     </text>
                   ) : null}
                 </g>
               );
             })}
             {outsideLabels.map(({ bar, center, left, textWidth, row }) => {
-              const labelY = bandY + bandHeight + 18 + row * 22;
+              const labelY = bandY + bandHeight + 18 + row * rowGap;
               return (
                 <path key={bar.name} d={`M ${center} ${bandY + bandHeight} V ${labelY - 14} H ${left + textWidth / 2}`} fill="none" stroke={bar.bandColor} strokeWidth="1" />
               );
             })}
             {outsideLabels.map(({ bar, text, textWidth, left, row }) => {
-              const labelY = bandY + bandHeight + 18 + row * 22;
+              const labelY = bandY + bandHeight + 18 + row * rowGap;
               return (
                 <g key={bar.name}>
-                  <rect x={left} y={labelY - 12} width={textWidth} height="16" fill="#fff" />
-                  <text x={left + 6} y={labelY} fontSize="11" fill="#3c4d6e">{text}</text>
+                  <rect x={left} y={labelY - 12 * Math.max(1, fs)} width={textWidth} height={16 * Math.max(1, fs)} fill="#fff" />
+                  <text x={left + 6} y={labelY} fontSize={scaledFont(11, st)} fill="#3c4d6e">{text}</text>
                 </g>
               );
             })}
             <g>
               {renderStack(overall, overallX, overallWidth)}
-              <text x={overallX + overallWidth / 2} y={bandY + bandHeight / 2} dy="0.35em" textAnchor="middle" fontSize="11" fontWeight="600" fill="#3c4d6e">全体</text>
+              <text x={overallX + overallWidth / 2} y={bandY + bandHeight / 2} dy="0.35em" textAnchor="middle" fontSize={scaledFont(11, st)} fontWeight="600" fill="#3c4d6e">全体</text>
             </g>
           </g>
         </svg>
       </div>
+      </WithLegend>
       <div className="marimekko-footer">
         <span>スクロールで詳細表示 ／ 狭い区分の名前は列の下に表示</span>
         <span className="chart-caption">列の幅 = 全体に占めるシェア ／ 列内の高さ = 列内の構成比 ／ 右端 = 全体の構成比</span>
@@ -355,13 +381,13 @@ function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, 
           {hover.segment.band ? (
             <>
               <strong>{hover.bar.name}</strong>
-              <span>数値: {numberFormat.format(hover.segment.value)}</span>
+              <span>数値: {formatValue(hover.segment.value, "number", roundToInteger, st)}</span>
               <span>全体に占めるシェア: {percent(hover.bar.share)}</span>
             </>
           ) : (
             <>
               <strong>{hover.bar.overall ? `全体 × ${hover.segment.name}` : `${hover.bar.name} × ${hover.segment.name}`}</strong>
-              <span>数値: {numberFormat.format(hover.segment.value)}</span>
+              <span>数値: {formatValue(hover.segment.value, "number", roundToInteger, st)}</span>
               <span>{hover.bar.name}内の構成比: {percent(hover.segment.share)}</span>
               {!hover.bar.overall && <span>{hover.bar.name}のシェア: {percent(hover.bar.share)}</span>}
             </>
@@ -375,7 +401,8 @@ function MarimekkoViewport({ analysis, bars, overall, series, expanded = false, 
 function MarimekkoChart({ analysis }) {
   const { columns, rows, chart } = analysis;
   const dialogRef = useRef(null);
-  const { bars, overall, series } = useMemo(() => buildMarimekko(columns, rows, chart), [columns, rows, chart]);
+  const st = useMemo(() => resolveStyle(analysis.style), [analysis.style]);
+  const { bars, overall, series } = useMemo(() => buildMarimekko(columns, rows, chart, st), [columns, rows, chart, st]);
 
   return (
     <>
@@ -384,6 +411,7 @@ function MarimekkoChart({ analysis }) {
         bars={bars}
         overall={overall}
         series={series}
+        st={st}
         onExpand={() => dialogRef.current?.showModal()}
       />
       <dialog className="chart-dialog" ref={dialogRef} aria-label={`${analysis.title}の拡大表示`}>
@@ -391,7 +419,7 @@ function MarimekkoChart({ analysis }) {
           <h2>{analysis.title}</h2>
           <button type="button" className="marimekko-expand" onClick={() => dialogRef.current?.close()}>閉じる</button>
         </div>
-        <MarimekkoViewport analysis={analysis} bars={bars} overall={overall} series={series} expanded />
+        <MarimekkoViewport analysis={analysis} bars={bars} overall={overall} series={series} st={st} expanded />
       </dialog>
     </>
   );
@@ -401,14 +429,19 @@ function ChartView({ analysis }) {
   if (analysis.chart.type === "marimekko") return <MarimekkoChart analysis={analysis} />;
   if (analysis.chart.type === "heatmap") return <HeatmapChart analysis={analysis} />;
   if (analysis.chart.type === "trellis") return <TrellisChart analysis={analysis} />;
-  if (analysis.chart.type === "map") return <WorldMap analysis={analysis} palette={palette} formatValue={formatValue} zoomLevels={zoomLevels} />;
+  if (analysis.chart.type === "map") {
+    const st = resolveStyle(analysis.style);
+    return <WorldMap analysis={analysis} st={st}
+      formatValue={(value, format, column) => formatValue(value, format, isIntegerColumn(analysis, column ?? analysis.chart.y), st)}
+      zoomLevels={zoomLevels} />;
+  }
   if (analysis.chart.type === "model_map") return <ModelMap analysis={analysis} />;
   if (analysis.chart.type === "price_map") return <PriceMap analysis={analysis} />;
   if (analysis.chart.type === "hit_list") return <HitList analysis={analysis} />;
   return <RechartsView analysis={analysis} />;
 }
 
-function buildTrellis(analysis) {
+function buildTrellis(analysis, st) {
   const { columns, rows, chart } = analysis;
   const x = columns.indexOf(chart.x);
   const facetRow = columns.indexOf(chart.facet_row);
@@ -438,22 +471,23 @@ function buildTrellis(analysis) {
     }
   }
   if (minimum === maximum) maximum = minimum + 1;
-  const seriesList = [...seriesNames].map(([key, name], index) => ({
-    key,
-    name,
-    color: index < palette.length ? palette[index] : `hsl(${(index * 137.508) % 360} 65% 45%)`,
-  }));
+  const colorFor = colorAssigner(st, { fallback: (index) => `hsl(${(index * 137.508) % 360} 65% 45%)` });
+  const seriesList = [...seriesNames].map(([key, name]) => ({ key, name, color: colorFor(name) }));
   return { columnNames: orderTrellisColumns([...columnNames], chart.x_order), rowNames: [...rowNames], seriesList, cells, minimum, maximum };
 }
 
-function TrellisViewport({ analysis, data, expanded = false, onExpand }) {
+function TrellisViewport({ analysis, data, st, expanded = false, onExpand }) {
   const scrollRef = useRef(null);
   const [availableWidth, setAvailableWidth] = useState(720);
   const [availableHeight, setAvailableHeight] = useState(380);
   const [zoom, setZoom] = useState(1);
   const [fitToView, setFitToView] = useState(false);
   const { columnNames, rowNames, seriesList, cells, minimum, maximum } = data;
-  const labelWidth = Math.max(...[minimum, maximum].map((value) => formatValue(value, analysis.chart.y_format).length * 6.5 + 2));
+  const fs = st.fontScale;
+  const showValues = st.showLabels ?? true;
+  const roundToInteger = isIntegerColumn(analysis, analysis.chart.y);
+  const format = (value) => formatValue(value, analysis.chart.y_format, roundToInteger, st);
+  const labelWidth = showValues ? Math.max(...[minimum, maximum].map((value) => format(value).length * 6.5 * fs + 2)) : 0;
   const slotWidth = Math.max(32, labelWidth);
   const cellWidth = Math.max(180, 24 + seriesList.length * slotWidth);
   const width = 128 + (columnNames.length + 1) * cellWidth;
@@ -499,17 +533,19 @@ function TrellisViewport({ analysis, data, expanded = false, onExpand }) {
             const x = 12 + index * slotWidth;
             const center = x + slotWidth / 2;
             if (typeof value !== "number") {
-              return <text key={item.key} x={center} y={baseline - 4} textAnchor="middle" fontSize="11">—</text>;
+              return <text key={item.key} x={center} y={baseline - 4} textAnchor="middle" fontSize={scaledFont(11, st)}>—</text>;
             }
             const y = yPosition(value);
             const textY = value < 0 ? Math.min(126, y + 13) : Math.max(12, y - 4);
             return (
               <g key={item.key}>
-                <title>{`${label(item.name)}: ${formatValue(value, analysis.chart.y_format)}`}</title>
+                <title>{`${label(item.name)}: ${format(value)}`}</title>
                 <rect x={center - 12} y={Math.min(y, baseline)} width="24" height={Math.abs(baseline - y)} fill={item.color} />
-                <text x={center} y={textY} textAnchor="middle" fontSize="11" fill="#19253e">
-                  {formatValue(value, analysis.chart.y_format)}
-                </text>
+                {showValues && (
+                  <text x={center} y={textY} textAnchor="middle" fontSize={scaledFont(11, st)} fill="#19253e">
+                    {format(value)}
+                  </text>
+                )}
               </g>
             );
           })}
@@ -518,12 +554,17 @@ function TrellisViewport({ analysis, data, expanded = false, onExpand }) {
     );
   }
 
+  const legendPosition = st.legend ?? "top";
+  const legend = (
+    <ul className="marimekko-legend trellis-legend" aria-label={`${analysis.chart.series}の凡例`} style={{ fontSize: scaledFont(12, st) }}>
+      {seriesList.map((item) => <li key={item.key}><i style={{ background: item.color }} />{label(item.name)}</li>)}
+    </ul>
+  );
+
   return (
     <div className="trellis">
       <p className="heatmap-context">{analysis.chart.context}</p>
-      <ul className="marimekko-legend trellis-legend" aria-label={`${analysis.chart.series}の凡例`}>
-        {seriesList.map((item) => <li key={item.key}><i style={{ background: item.color }} />{label(item.name)}</li>)}
-      </ul>
+      {legendPosition === "top" && legend}
       <div className="chart-viewport-toolbar">
         <div className="marimekko-controls" aria-label="グラフの表示倍率">
           <button type="button" className={`marimekko-fit ${fitToView ? "active" : ""}`} aria-pressed={fitToView} onClick={showWholeChart}>全体を表示</button>
@@ -533,11 +574,13 @@ function TrellisViewport({ analysis, data, expanded = false, onExpand }) {
           {!expanded && <button type="button" className="marimekko-expand" onClick={onExpand}>拡大して見る</button>}
         </div>
       </div>
+      <WithLegend position={legendPosition === "top" ? "none" : legendPosition} legend={legend}>
       <div className="chart-viewport-scroll trellis-scroll" ref={scrollRef} tabIndex={0} role="region"
-        aria-label="トレリスチャート。左右・上下にスクロールできます。">
+        aria-label="トレリスチャート。左右・上下にスクロールできます。"
+        style={st.height && !expanded ? { height: st.height } : undefined}>
         <div className="chart-viewport-canvas" style={{ width: width * scale, height: height * scale }}>
           <div className="chart-viewport-content" style={{ width, height, transform: `scale(${scale})` }}>
-            <table className="trellis-table" style={{ width }}>
+            <table className="trellis-table" style={{ width, fontSize: `${fs}em` }}>
               <colgroup><col style={{ width: 128 }} />{[...columnNames, ["total", null]].map(([key]) => <col key={key} style={{ width: cellWidth }} />)}</colgroup>
               <thead><tr>
                 <th scope="col">{analysis.chart.facet_row} ＼ {analysis.chart.x}</th>
@@ -562,7 +605,8 @@ function TrellisViewport({ analysis, data, expanded = false, onExpand }) {
           </div>
         </div>
       </div>
-      <p className="heatmap-legend">すべての棒は共通の尺度（{formatValue(minimum, analysis.chart.y_format)}〜{formatValue(maximum, analysis.chart.y_format)}）。「—」はデータなし。</p>
+      </WithLegend>
+      <p className="heatmap-legend">すべての棒は共通の尺度（{format(minimum)}〜{format(maximum)}）。「—」はデータなし。</p>
     </div>
   );
 }
@@ -570,27 +614,53 @@ function TrellisViewport({ analysis, data, expanded = false, onExpand }) {
 function TrellisChart({ analysis }) {
   const dialogRef = useRef(null);
   const [expanded, setExpanded] = useState(false);
-  const data = useMemo(() => buildTrellis(analysis), [analysis]);
+  const st = useMemo(() => resolveStyle(analysis.style), [analysis.style]);
+  const data = useMemo(() => buildTrellis(analysis, st), [analysis, st]);
   function openDialog() {
     setExpanded(true);
     dialogRef.current?.showModal();
   }
   return (
     <>
-      <TrellisViewport analysis={analysis} data={data} onExpand={openDialog} />
+      <TrellisViewport analysis={analysis} data={data} st={st} onExpand={openDialog} />
       <dialog className="chart-dialog" ref={dialogRef} aria-label={`${analysis.title}の拡大表示`} onClose={() => setExpanded(false)}>
         <div className="chart-dialog-header">
           <h2>{analysis.title}</h2>
           <button type="button" className="marimekko-expand" onClick={() => dialogRef.current?.close()}>閉じる</button>
         </div>
-        {expanded && <TrellisViewport analysis={analysis} data={data} expanded />}
+        {expanded && <TrellisViewport analysis={analysis} data={data} st={st} expanded />}
       </dialog>
     </>
   );
 }
 
 function HeatmapChart({ analysis }) {
+  const dialogRef = useRef(null);
+  const [expanded, setExpanded] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const props = { analysis, zoom, setZoom };
+  function openDialog() {
+    setExpanded(true);
+    dialogRef.current?.showModal();
+  }
+  return (
+    <>
+      <HeatmapTable {...props} onExpand={openDialog} />
+      <dialog className="chart-dialog" ref={dialogRef} aria-label={`${analysis.title}の拡大表示`} onClose={() => setExpanded(false)}>
+        <div className="chart-dialog-header">
+          <h2>{analysis.title}</h2>
+          <button type="button" className="marimekko-expand" onClick={() => dialogRef.current?.close()}>閉じる</button>
+        </div>
+        {expanded && <HeatmapTable {...props} expanded />}
+      </dialog>
+    </>
+  );
+}
+
+function HeatmapTable({ analysis, zoom, setZoom, expanded = false, onExpand }) {
   const { columns, rows, chart } = analysis;
+  const st = resolveStyle(analysis.style);
+  const roundToInteger = isIntegerColumn(analysis, chart.y);
   const indices = {
     x: columns.indexOf(chart.x),
     row: columns.indexOf(chart.series),
@@ -618,19 +688,22 @@ function HeatmapChart({ analysis }) {
   const label = (value) => value === null ? "（不明）" : String(value);
   const changeText = (value) => {
     if (typeof value !== "number") return "—";
-    const rounded = Math.abs(value) < 0.05 ? 0 : value;
-    return `${rounded > 0 ? "+" : ""}${numberFormat.format(rounded)}${chart.change_format === "point" ? "pt" : "%"}`;
+    const digits = percentDigits(st);
+    const rounded = Math.abs(value) < 0.5 * 10 ** -digits ? 0 : value;
+    const text = st.percentDecimals === null ? changeFormat.format(rounded) : rounded.toFixed(digits);
+    return `${rounded > 0 ? "+" : ""}${text}${chart.change_format === "point" ? "pt" : "%"}`;
   };
+  const rgba = (rgb, alpha) => `rgba(${rgb.join(", ")}, ${alpha})`;
   const cell = (rowName, columnName, totalRow, totalColumn, cellKey) => {
     const values = cells.get(key(rowName, columnName, totalRow, totalColumn));
     const value = values?.[indices.value];
     const change = values?.[indices.change];
     const colorValue = chart.color_mode === "change" ? change : value;
     const intensity = typeof colorValue === "number" && maxColorValue > 0 ? Math.min(Math.abs(colorValue) / maxColorValue, 1) * 0.48 : 0;
-    const backgroundColor = intensity ? `rgba(${colorValue > 0 ? "30, 120, 230" : "225, 75, 65"}, ${intensity})` : undefined;
+    const backgroundColor = intensity ? rgba(colorValue > 0 ? st.positive : st.negative, intensity) : undefined;
     return (
       <td key={cellKey} style={{ backgroundColor }} className={totalRow || totalColumn ? "heatmap-total" : undefined}>
-        <span>{typeof value === "number" ? formatValue(value, chart.y_format) : "—"}</span>
+        <span>{typeof value === "number" ? formatValue(value, chart.y_format, roundToInteger, st) : "—"}</span>
         {chart.color_mode === "change" && <span className="heatmap-change">{changeText(change)}</span>}
       </td>
     );
@@ -638,8 +711,17 @@ function HeatmapChart({ analysis }) {
   return (
     <div className="heatmap">
       <p className="heatmap-context">{chart.context}</p>
-      <div className="heatmap-scroll" tabIndex={0} role="region" aria-label={`${analysis.title}のヒートマップ`}>
-        <table className="heatmap-table">
+      <div className="chart-viewport-toolbar">
+        <div className="marimekko-controls" aria-label="ヒートマップの表示倍率">
+          <button type="button" aria-label="ヒートマップを縮小" disabled={zoom <= 0.5} onClick={() => setZoom(Math.max(0.5, zoom - 0.25))}>−</button>
+          <span className="marimekko-zoom-value" aria-live="polite">{Math.round(zoom * 100)}%</span>
+          <button type="button" aria-label="ヒートマップを拡大" disabled={zoom >= 2} onClick={() => setZoom(Math.min(2, zoom + 0.25))}>＋</button>
+          {!expanded && <button type="button" className="marimekko-expand" onClick={onExpand}>拡大して見る</button>}
+        </div>
+      </div>
+      <div className="heatmap-scroll" tabIndex={0} role="region" aria-label={`${analysis.title}のヒートマップ`}
+        style={st.height && !expanded ? { maxHeight: st.height } : undefined}>
+        <table className="heatmap-table" style={{ fontSize: `${13 * zoom * st.fontScale}px` }}>
           <thead>
             <tr>
               <th scope="col">{chart.series} ＼ {chart.x}</th>
@@ -664,16 +746,23 @@ function HeatmapChart({ analysis }) {
         </table>
       </div>
       <p className="heatmap-legend">
-        {chart.color_mode === "change"
-          ? "赤：減少　白：変化なし／算出不可　青：増加。色の濃さは区分別セルの最大増減幅を基準とします。"
-          : "青：値が大きいほど濃く表示。色の濃さは区分別セルの最大値を基準とします。"}
+        {chart.color_mode === "change" ? (
+          st.hasPositiveColor || st.hasNegativeColor ? (
+            <>
+              <i className="heatmap-swatch" style={{ background: rgba(st.negative, 0.48) }} />減少　白：変化なし／算出不可　
+              <i className="heatmap-swatch" style={{ background: rgba(st.positive, 0.48) }} />増加。色の濃さは区分別セルの最大増減幅を基準とします。
+            </>
+          ) : "赤：減少　白：変化なし／算出不可　青：増加。色の濃さは区分別セルの最大増減幅を基準とします。"
+        ) : st.hasPositiveColor ? (
+          <><i className="heatmap-swatch" style={{ background: rgba(st.positive, 0.48) }} />値が大きいほど濃く表示。色の濃さは区分別セルの最大値を基準とします。</>
+        ) : "青：値が大きいほど濃く表示。色の濃さは区分別セルの最大値を基準とします。"}
         数値がない場合は「—」。
       </p>
     </div>
   );
 }
 
-function RechartsViewport({ data, renderChart, axisCategories = true, expanded = false, onExpand }) {
+function RechartsViewport({ data, renderChart, st, axisCategories = true, expanded = false, onExpand }) {
   const scrollRef = useRef(null);
   const [availableWidth, setAvailableWidth] = useState(720);
   const [availableHeight, setAvailableHeight] = useState(380);
@@ -690,11 +779,11 @@ function RechartsViewport({ data, renderChart, axisCategories = true, expanded =
     return () => observer.disconnect();
   }, []);
 
-  const chartWidth = axisCategories
-    ? Math.max(availableWidth, 72 + data.reduce((width, point) => width + Math.max(80, Math.min(200, String(point.x).length * 8 + 32)), 0))
-    : availableWidth;
+  const chartWidth = st.width ?? (axisCategories
+    ? Math.max(availableWidth, 72 + data.reduce((width, point) => width + Math.max(80, Math.min(200, String(point.x).length * 8 * st.fontScale + 32)), 0))
+    : availableWidth);
   const legendRows = Math.ceil(data.length / Math.max(1, Math.floor(availableWidth / 112)));
-  const chartHeight = axisCategories ? 380 : Math.max(380, Math.min(900, 300 + legendRows * 22));
+  const chartHeight = st.height ?? (axisCategories ? 380 : Math.max(380, Math.min(900, 300 + legendRows * 22)));
   const scale = fitToView ? Math.min(1, availableWidth / chartWidth, availableHeight / chartHeight) : zoom;
 
   function changeZoom(direction) {
@@ -733,6 +822,7 @@ function RechartsViewport({ data, renderChart, axisCategories = true, expanded =
         tabIndex={0}
         role="region"
         aria-label="グラフ。左右・上下にスクロールできます。"
+        style={st.height && !expanded ? { height: st.height + 16 } : undefined}
       >
         <div className="chart-viewport-canvas" style={{ width: chartWidth * scale, height: chartHeight * scale }}>
           <div
@@ -747,7 +837,7 @@ function RechartsViewport({ data, renderChart, axisCategories = true, expanded =
   );
 }
 
-function RechartsViewportDialog({ analysis, data, renderChart, axisCategories = true }) {
+function RechartsViewportDialog({ analysis, data, renderChart, st, axisCategories = true }) {
   const dialogRef = useRef(null);
 
   return (
@@ -755,6 +845,7 @@ function RechartsViewportDialog({ analysis, data, renderChart, axisCategories = 
       <RechartsViewport
         data={data}
         renderChart={renderChart}
+        st={st}
         axisCategories={axisCategories}
         onExpand={() => dialogRef.current?.showModal()}
       />
@@ -763,7 +854,7 @@ function RechartsViewportDialog({ analysis, data, renderChart, axisCategories = 
           <h2>{analysis.title}</h2>
           <button type="button" className="marimekko-expand" onClick={() => dialogRef.current?.close()}>閉じる</button>
         </div>
-        <RechartsViewport data={data} renderChart={renderChart} axisCategories={axisCategories} expanded />
+        <RechartsViewport data={data} renderChart={renderChart} st={st} axisCategories={axisCategories} expanded />
       </dialog>
     </>
   );
@@ -771,46 +862,69 @@ function RechartsViewportDialog({ analysis, data, renderChart, axisCategories = 
 
 function RechartsView({ analysis }) {
   const { columns, rows, chart } = analysis;
-  const { data, series } = useMemo(() => buildChart(columns, rows, chart), [columns, rows, chart]);
+  const st = useMemo(() => resolveStyle(analysis.style), [analysis.style]);
+  const { data, series } = useMemo(() => buildChart(columns, rows, chart, st), [columns, rows, chart, st]);
   const format = chart.y_format;
-  const isBar = !["pie", "line"].includes(chart.type);
-  const tooltip = (
+  const roundToInteger = isIntegerColumn(analysis, chart.y) && format !== "percent";
+  const isBar = !["pie", "donut", "line"].includes(chart.type);
+  const tooltip = isBar ? (
+    <Tooltip cursor={false} shared={false} content={<BarTooltip format={format} roundToInteger={roundToInteger} st={st} />} />
+  ) : (
     <Tooltip
-      shared={!isBar}
-      cursor={isBar ? false : undefined}
-      labelFormatter={(label, payload) => label || payload?.[0]?.payload?.x}
-      formatter={(value) => formatValue(value, format)}
+      formatter={(value) => formatValue(value, format, roundToInteger, st)}
       itemSorter={(item) => -(item.value ?? 0)}
-      contentStyle={{ borderRadius: 8, borderColor: "#e3e5ea", fontSize: 12 }}
+      contentStyle={{ borderRadius: 8, borderColor: "#e3e5ea", fontSize: scaledFont(12, st) }}
     />
   );
-  const legend = <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: 12, paddingTop: 8 }} />;
-  const axisProps = { tick: { fontSize: 11, fill: "#5f6470" }, tickLine: false, axisLine: { stroke: "#d9dce3" } };
+  const legendPosition = st.legend ?? "bottom";
+  const sideLegend = legendPosition === "left" || legendPosition === "right";
+  const legend = legendPosition === "none" ? null : (
+    <Legend
+      iconType="circle"
+      iconSize={8}
+      layout={sideLegend ? "vertical" : "horizontal"}
+      verticalAlign={sideLegend ? "middle" : legendPosition}
+      align={sideLegend ? legendPosition : "center"}
+      wrapperStyle={{ fontSize: scaledFont(12, st), [legendPosition === "top" ? "paddingBottom" : "paddingTop"]: 8 }}
+    />
+  );
+  const axisProps = { tick: { fontSize: scaledFont(11, st), fill: "#5f6470" }, tickLine: false, axisLine: { stroke: "#d9dce3" } };
+  const showLabels = st.showLabels === true;
+  const labelFormatter = (value) => formatValue(value, format, roundToInteger, st);
+  const labelProps = { fontSize: scaledFont(10, st), fill: "#3c4d6e", formatter: labelFormatter };
 
   const percentStack = chart.type === "stacked_bar_100";
   const stacked = percentStack || chart.type === "stacked_bar";
   const yTick = percentStack
     ? (value) => `${Math.round(value * 100)}%`
-    : format === "percent" ? (value) => `${value}%` : (value) => compactFormat.format(value);
-  const yAxis = <YAxis {...axisProps} axisLine={false} tickFormatter={yTick} width={56} domain={percentStack ? [0, 1] : undefined} />;
+    : format === "percent" ? (value) => `${value}%`
+      : (value) => roundToInteger && Math.abs(value) < 10000 ? formatInteger(value) : compactFormat.format(value);
+  const yAxis = <YAxis {...axisProps} axisLine={false} tickFormatter={yTick} width={Math.round(56 * Math.max(1, st.fontScale))}
+    allowDecimals={!roundToInteger || percentStack} domain={percentStack ? [0, 1] : undefined} />;
   const xAxis = <XAxis dataKey="x" {...axisProps} interval="preserveStartEnd" minTickGap={8} />;
   const grid = <CartesianGrid stroke="#eceef2" vertical={false} />;
-  const showLegend = series.length > 1 || chart.series;
+  const showLegend = legend && (series.length > 1 || chart.series);
+  const chartMargin = { top: showLabels ? 20 : 8, right: 16, left: 0, bottom: 0 };
 
   if (chart.type === "pie" || chart.type === "donut") {
-    const slices = data.map((point, index) => ({ name: point.x, value: point.s0, color: palette[index % palette.length] }));
+    const colorFor = colorAssigner(st, { otherColor, isOther: isTrailing });
+    const slices = data.map((point) => ({ name: point.x, value: point.s0, color: colorFor(point.x) }));
     return <RechartsViewportDialog
       analysis={analysis}
       data={data}
+      st={st}
       axisCategories={false}
       renderChart={(width, height) => {
         const outerRadius = Math.min(160, width * 0.32, height * 0.32);
         return (
           <ResponsiveContainer width={width} height={height}>
             <PieChart>
-              <Pie data={slices} dataKey="value" nameKey="name" innerRadius={chart.type === "donut" ? outerRadius * 0.5 : 0} outerRadius={outerRadius} paddingAngle={1} isAnimationActive={false}>
+              <Pie data={slices} dataKey="value" nameKey="name" innerRadius={chart.type === "donut" ? outerRadius * 0.5 : 0} outerRadius={outerRadius} paddingAngle={1} isAnimationActive={false}
+                label={showLabels ? ({ value }) => labelFormatter(value) : false}
+                labelLine={showLabels}
+                style={{ fontSize: scaledFont(11, st) }}>
                 {slices.map((slice) => (
-                  <Cell key={slice.name} fill={trailingLabels.has(slice.name.toLowerCase()) ? otherColor : slice.color} />
+                  <Cell key={slice.name} fill={slice.color} />
                 ))}
               </Pie>
               {tooltip}
@@ -827,12 +941,15 @@ function RechartsView({ analysis }) {
       <RechartsViewportDialog
         analysis={analysis}
         data={data}
+        st={st}
         renderChart={(width, height) => (
           <ResponsiveContainer width={width} height={height}>
-            <LineChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
+            <LineChart data={data} margin={chartMargin}>
               {grid}{xAxis}{yAxis}{tooltip}{showLegend && legend}
               {series.map((item) => (
-                <Line key={item.key} dataKey={item.key} name={item.name} stroke={item.color} strokeWidth={2} dot={false} isAnimationActive={false} />
+                <Line key={item.key} dataKey={item.key} name={item.name} stroke={item.color} strokeWidth={2} dot={false} isAnimationActive={false}>
+                  {showLabels && <LabelList dataKey={item.key} position="top" {...labelProps} />}
+                </Line>
               ))}
             </LineChart>
           </ResponsiveContainer>
@@ -844,9 +961,10 @@ function RechartsView({ analysis }) {
     <RechartsViewportDialog
       analysis={analysis}
       data={data}
+      st={st}
       renderChart={(width, height) => (
         <ResponsiveContainer width={width} height={height}>
-          <BarChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 0 }} stackOffset={percentStack ? "expand" : undefined}>
+          <BarChart data={data} margin={chartMargin} stackOffset={percentStack ? "expand" : undefined}>
             {grid}{xAxis}{yAxis}{tooltip}{showLegend && legend}
             {series.map((item) => (
               <Bar
@@ -857,7 +975,15 @@ function RechartsView({ analysis }) {
                 stackId={stacked ? "stack" : undefined}
                 maxBarSize={48}
                 isAnimationActive={false}
-              />
+              >
+                {!chart.series && st.custom.size > 0 && data.map((point) => (
+                  <Cell key={point.x} fill={customColor(st, point.x) ?? item.color} />
+                ))}
+                {showLabels && (
+                  <LabelList dataKey={item.key} position={stacked ? "center" : "top"} {...labelProps}
+                    fill={stacked ? readableText(item.color) : labelProps.fill} />
+                )}
+              </Bar>
             ))}
           </BarChart>
         </ResponsiveContainer>
@@ -886,6 +1012,7 @@ export default function AnalysisResult({ analysis }) {
     ? Boolean(analysis.chart.hit_periods?.length)
     : analysis.chart.type !== "table" && analysis.rows.length > 0;
   const tableRows = analysis.rows.slice(0, maxTableRows);
+  const st = resolveStyle(analysis.style);
   const table = (
     <div className="data-table-wrap">
       <table className="data-table">
@@ -894,7 +1021,9 @@ export default function AnalysisResult({ analysis }) {
           {tableRows.map((row, rowIndex) => (
             <tr key={rowIndex}>
               {row.map((value, index) => (
-                <td key={index} className={typeof value === "number" ? "numeric" : undefined}>{formatCell(value)}</td>
+                <td key={index} className={typeof value === "number" ? "numeric" : undefined}>
+                  {formatCell(value, isIntegerColumn(analysis, analysis.columns[index]), st)}
+                </td>
               ))}
             </tr>
           ))}
@@ -914,6 +1043,9 @@ export default function AnalysisResult({ analysis }) {
         </span>
         <button type="button" className="text-button" onClick={() => downloadCsv(analysis)}>CSVをダウンロード</button>
       </div>
+      {analysis.integer_columns?.length > 0 && (
+        <p className="analysis-note">台数・売上金額は画面表示のみ四捨五入しています。CSVは丸める前の値です。</p>
+      )}
       {hasChart && (
         <details className="analysis-details">
           <summary>データを表示</summary>

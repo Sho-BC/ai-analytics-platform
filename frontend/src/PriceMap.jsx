@@ -1,8 +1,8 @@
 import { useMemo, useRef, useState } from "react";
 import { buildPriceMap } from "./priceMap.js";
+import { formatInteger } from "./numberFormat.js";
+import { formatNumber, formatPercent, readableText, resolveStyle } from "./chartStyle.js";
 
-const numberFormat = new Intl.NumberFormat("ja-JP", { maximumFractionDigits: 20 });
-const priceFormat = new Intl.NumberFormat("ja-JP", { maximumFractionDigits: 2 });
 const fields = [
   ["model", "Model"], ["asp", "ASP"], ["units", "Unit"],
   ["unit_share", "Unit Share"], ["value_share", "Value Share"], ["panel", "Panel"],
@@ -13,21 +13,25 @@ function label(value) {
   return value === "" ? "（空欄）" : String(value);
 }
 
-function display(value, field) {
+function display(value, field, st) {
   if (value === null || value === undefined) return "—";
-  if (field === "unit_share" || field === "value_share") return `${value.toFixed(1)}%`;
-  if (field === "asp") return priceFormat.format(value);
-  if (field === "units") return numberFormat.format(value);
+  if (field === "unit_share" || field === "value_share") return formatPercent(value, st);
+  if (field === "asp") return formatNumber(value, st, 2);
+  if (field === "units") return formatInteger(value);
   return label(value);
 }
 
 function PriceMapTable({ analysis, data, zoom, setZoom, expanded = false, onExpand }) {
   const indexes = new Map(fields.map(([field]) => [field, analysis.columns.indexOf(field)]));
+  const st = resolveStyle(analysis.style);
   return (
     <div className="price-map">
       <p className="heatmap-context">{analysis.chart.context}</p>
       <p className="heatmap-context">国・地域：{analysis.chart.price_country}、通貨：{analysis.chart.price_currency}。価格帯は表示通貨によるモデル平均ASPで判定。シェアの分母は対象市場全体。</p>
       {analysis.chart.warnings?.map((warning) => <p className="world-map-warning" role="status" key={warning}>{warning}</p>)}
+      {data.missingBrands.length > 0 && (
+        <p className="world-map-warning" role="status">指定したブランドが表示結果にありません：{data.missingBrands.join("、")}。</p>
+      )}
       <div className="chart-viewport-toolbar">
         <div className="marimekko-controls" aria-label="PriceMapの表示倍率">
           <button type="button" aria-label="PriceMapを縮小" disabled={zoom <= 0.5} onClick={() => setZoom(Math.max(0.5, zoom - 0.25))}>−</button>
@@ -36,8 +40,15 @@ function PriceMapTable({ analysis, data, zoom, setZoom, expanded = false, onExpa
           {!expanded && <button type="button" className="marimekko-expand" onClick={onExpand}>拡大して見る</button>}
         </div>
       </div>
-      <div className="chart-viewport-scroll price-map-scroll" role="region" tabIndex={0} aria-label="PriceMap。左右・上下にスクロールできます。">
-        <table className="price-map-table" style={{ fontSize: `${13 * zoom}px` }}>
+      <div className="chart-viewport-scroll price-map-scroll" role="region" tabIndex={0} aria-label="PriceMap。左右・上下にスクロールできます。"
+        style={st.height && !expanded ? { height: st.height } : undefined}>
+        <table className={`price-map-table${st.priceMapBandColor ? " price-map-custom-band" : ""}`} style={{
+          fontSize: `${13 * zoom * st.fontScale}px`,
+          ...(st.priceMapBandColor ? {
+            "--price-map-band-color": st.priceMapBandColor,
+            "--price-map-band-text-color": readableText(st.priceMapBandColor),
+          } : {}),
+        }}>
           <thead>
             <tr>
               <th rowSpan={2}>価格帯</th>
@@ -60,7 +71,7 @@ function PriceMapTable({ analysis, data, zoom, setZoom, expanded = false, onExpa
                     {brandCells.flatMap((cell, brandIndex) => fields.map(([field]) => {
                       const row = cell[index];
                       return <td key={JSON.stringify([data.brands[brandIndex], field])} className={["asp", "units", "unit_share", "value_share"].includes(field) ? "numeric" : undefined}>
-                        {row ? display(row[indexes.get(field)], field) : ""}
+                        {row ? display(row[indexes.get(field)], field, st) : ""}
                       </td>;
                     }))}
                   </tr>

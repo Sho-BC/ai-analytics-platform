@@ -51,6 +51,8 @@ INPUT_TABLE = f"{CATALOG}.raw.csv_input_{DATASET_ID}_{suffix}"
 READY_TABLE = f"{CATALOG}.raw.csv_ready_{DATASET_ID}_{suffix}"
 METADATA_COLUMNS = {"_source_file", "_loaded_at"}
 MEASURE_PREFIXES = ("UNITS", "VALUE_IN_", "RATE_IN_", "ASP_IN_")
+# 実データは旧Excelから推定したDECIMALの桁数に収まらず、DISPLAY_SIZEには「77+」もあるため型を変えます。
+STRING_COLUMNS = {"DISPLAY_SIZE"}
 
 print(f"データセット: {DATASET_ID}")
 print(f"CSV: {CSV_PATH}")
@@ -111,6 +113,14 @@ if file_signature(CSV_PATH) != original_file_signature:
 print(f"文字コード: {ENCODING} / ファイルサイズ: {original_file_signature[0]:,} bytes")
 
 # COMMAND ----------
+
+def target_type(name, raw_type):
+    if name.startswith(MEASURE_PREFIXES):
+        return "DOUBLE"
+    if name in STRING_COLUMNS:
+        return "STRING"
+    return raw_type
+
 
 def sql_name(name):
     return "`" + name.replace("`", "``") + "`"
@@ -185,7 +195,8 @@ def stage_query(stage_table, input_table, fields, source_path):
         else:
             value = value_expression(name, raw_type)
         selections.append(f"{value} AS {sql_name(name)}")
-    return f"CREATE TABLE {stage_table} AS SELECT DISTINCT " + ", ".join(selections) + f" FROM {input_table}"
+    # The CSV is detail-level: identical rows are separate sales records, so keep every row.
+    return f"CREATE TABLE {stage_table} AS SELECT " + ", ".join(selections) + f" FROM {input_table}"
 
 
 def count_errors(checks, input_table):
@@ -212,7 +223,9 @@ fields = [(field.name, field.dataType.simpleString().upper()) for field in raw.s
 raw_types = dict(fields)
 if raw_types.get("_source_file") != "STRING" or raw_types.get("_loaded_at") != "TIMESTAMP":
     raise ValueError(f"{RAW_TABLE} の取込元・取込日時の列が想定と異なります。")
-data_fields = [(name, data_type) for name, data_type in fields if name not in METADATA_COLUMNS]
+target_fields = [(name, target_type(name, data_type)) for name, data_type in fields]
+target_types = dict(target_fields)
+data_fields = [(name, data_type) for name, data_type in target_fields if name not in METADATA_COLUMNS]
 required = {"AREA", "LOCATION", "CURRENCY", "MODEL", "ASP_IN_LC", "ASP_IN_USD", "YEARMONTH", "UNITS"}
 if DATASET_ID == "tv_weekly":
     required |= {"WEEK", "YEARWEEK", "PRODUCTGROUP"}
@@ -241,8 +254,12 @@ type_pattern = re.compile(r"STRING|INT|BIGINT|DOUBLE|BOOLEAN|DATE|TIMESTAMP|DECI
 for name, data_type in configured:
     if name not in raw_types or name in METADATA_COLUMNS or not type_pattern.fullmatch(data_type):
         raise ValueError(f"AIビューの列設定を確認してください: {name} / {data_type}")
+    if target_types[name] == "STRING" and data_type != "STRING":
+        raise ValueError(f"先に列設定の {DATASET_ID}.{name} の型を STRING に変更してください（現在: {data_type}）。")
 
 print(f"入れ替え前のRawバージョン: {raw_version}")
+changed_types = {name: f"{raw_types[name]} → {data_type}" for name, data_type in target_fields if raw_types[name] != data_type}
+print(f"Rawで型を変更する列: {changed_types or 'なし'}")
 
 # COMMAND ----------
 
@@ -265,7 +282,7 @@ extra = sorted(set(csv_columns) - set(expected_columns))
 if len(csv_columns) != len(set(csv_columns)) or missing or extra:
     raise ValueError(f"CSVとRawの列が一致しません。CSVにない列: {missing} / 余分な列: {extra}")
 
-csv.write.mode("errorifexists").saveAsTable(INPUT_TABLE)
+csv.writeTo(INPUT_TABLE).create()
 print(f"CSVの一時テーブル: {INPUT_TABLE}")
 if file_signature(CSV_PATH) != original_file_signature:
     raise ValueError("取込中にCSVが変更されました。一時テーブルを使わず最初からやり直してください。")
@@ -283,7 +300,7 @@ for required_asp in ("ASP_IN_LC", "ASP_IN_USD"):
     if (required_asp, "DOUBLE") not in view_checks:
         view_checks.append((required_asp, "DOUBLE"))
 view_errors = count_errors(
-    [(f"{name} ({data_type})", configured_cast_error(name, raw_types[name], data_type)) for name, data_type in view_checks],
+    [(f"{name} ({data_type})", configured_cast_error(name, target_types[name], data_type)) for name, data_type in view_checks],
     INPUT_TABLE,
 )
 if view_errors:
@@ -292,20 +309,22 @@ if view_errors:
 if DATASET_ID == "tv_weekly":
     week_checks = []
     for name in ("WEEK", "YEARWEEK"):
-        value = value_expression(name, raw_types[name])
+        value = value_expression(name, target_types[name])
         integer = f"TRY_CAST(({value}) AS BIGINT)"
         week_checks.append((name, f"({value}) IS NULL OR {integer} IS NULL OR TRY_CAST(({value}) AS DOUBLE) <> {integer}"))
     week_errors = count_errors(week_checks, INPUT_TABLE)
     if week_errors:
         raise ValueError(f"週番号がNULLまたは整数でない行があります: {week_errors}")
 
-spark.sql(stage_query(READY_TABLE, INPUT_TABLE, fields, CSV_PATH))
+spark.sql(stage_query(READY_TABLE, INPUT_TABLE, target_fields, CSV_PATH))
 print(f"検証中の候補テーブル: {READY_TABLE}")
 ready = spark.table(READY_TABLE)
 ready_types = {field.name: field.dataType.simpleString().upper() for field in ready.schema.fields}
-if ready_types != raw_types:
-    raise ValueError(f"候補テーブルの型がRawと一致しません: Raw={raw_types} / 候補={ready_types}")
+if ready_types != target_types:
+    raise ValueError(f"候補テーブルの型が想定と一致しません: 想定={target_types} / 候補={ready_types}")
 ready_count = ready.count()
+if ready_count != input_count:
+    raise ValueError(f"候補の行数がCSVと一致しません: CSV={input_count:,} / 候補={ready_count:,}")
 key_columns = [
     name for name, _ in data_fields if not name.startswith(MEASURE_PREFIXES)
 ]
@@ -315,8 +334,6 @@ keys = ", ".join(sql_name(name) for name in key_columns)
 duplicate_keys = spark.sql(
     f"SELECT COUNT(*) AS n FROM (SELECT 1 FROM {READY_TABLE} GROUP BY {keys} HAVING COUNT(*) > 1)"
 ).first()["n"]
-if duplicate_keys:
-    raise ValueError(f"同じキーで集計値が異なる行が {duplicate_keys:,} 組あります。Rawは更新していません。")
 
 # COMMAND ----------
 
@@ -393,11 +410,12 @@ SELECT MIN(TRY_CAST({sql_name(period_column)} AS BIGINT)) AS first_period,
 FROM {READY_TABLE}
 """).first()
 print(f"CSVの行数: {input_count:,}")
-print(f"完全に同じ行として除外した件数: {input_count - ready_count:,}")
 print(f"反映候補の行数: {ready_count:,}")
+print(f"集計値以外が同じで複数行ある組（明細データのため正常、全行を取り込みます）: {duplicate_keys:,}")
 print(f"{period_column}: {summary['first_period']} ～ {summary['last_period']} / 台数合計: {summary['total_units']}")
 print(f"Rawのバージョン: {raw_version} / 候補のバージョン: {ready_version}")
 print("件数・期間・台数合計・上記の注意を確認し、反映直前に両テーブルのバージョンが変わっていないことを確認してください。")
-print("CSVにない既存の期間・行はすべて削除されます。問題なければSQLエディタで次を実行してください。")
-print(f"INSERT OVERWRITE TABLE {RAW_TABLE} BY NAME SELECT * FROM {READY_TABLE};")
+print("CSVにない既存の期間・行はすべて削除され、Rawの列の型も候補に合わせて変わります。")
+print("問題なければSQLエディタで次を実行してください（REPLACEは履歴と権限を保持します）。")
+print(f"CREATE OR REPLACE TABLE {RAW_TABLE} AS SELECT * FROM {READY_TABLE};")
 print(f"確認後に削除できる一時テーブル: {INPUT_TABLE}, {READY_TABLE}")

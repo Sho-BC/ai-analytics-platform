@@ -1,5 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { buildModelMap } from "./modelMap.js";
+import { formatInteger, isIntegerColumn } from "./numberFormat.js";
+import { formatNumber, resolveStyle } from "./chartStyle.js";
 
 const numberFormat = new Intl.NumberFormat("ja-JP", { maximumFractionDigits: 20 });
 
@@ -10,6 +12,13 @@ function label(value) {
 
 function ModelMapTable({ analysis, data, zoom, setZoom, expanded = false, onExpand }) {
   const { chart } = analysis;
+  const roundToInteger = chart.y_format !== "percent" && isIntegerColumn(analysis, chart.y);
+  const st = resolveStyle(analysis.style);
+  const decimals = chart.y_format === "percent" ? st.percentDecimals : st.numberDecimals;
+  const formatValue = (value) => {
+    if (roundToInteger) return formatInteger(value);
+    return decimals === null ? numberFormat.format(value) : formatNumber(value, { ...st, numberDecimals: decimals });
+  };
   const rowStarts = data.rowHeaders.map((level) => new Map(level.map((group) => [group.start, group])));
   return (
     <div className="model-map">
@@ -22,8 +31,9 @@ function ModelMapTable({ analysis, data, zoom, setZoom, expanded = false, onExpa
           {!expanded && <button type="button" className="marimekko-expand" onClick={onExpand}>拡大して見る</button>}
         </div>
       </div>
-      <div className="chart-viewport-scroll model-map-scroll" role="region" tabIndex={0} aria-label="モデルマップ。左右・上下にスクロールできます。">
-        <table className="model-map-table" style={{ fontSize: `${13 * zoom}px` }}>
+      <div className="chart-viewport-scroll model-map-scroll" role="region" tabIndex={0} aria-label="モデルマップ。左右・上下にスクロールできます。"
+        style={st.height && !expanded ? { height: st.height } : undefined}>
+        <table className="model-map-table" style={{ fontSize: `${13 * zoom * st.fontScale}px` }}>
           <thead>
             {data.columnHeaders.map((groups, level) => (
               <tr key={chart.column_dimensions[level]}>
@@ -54,7 +64,7 @@ function ModelMapTable({ analysis, data, zoom, setZoom, expanded = false, onExpa
                     <td key={key}>
                       {entries?.map((entry) => (
                         <div className="model-map-entry" key={JSON.stringify(entry.model)}>
-                          {label(entry.model)}{chart.y !== null && ` (${entry.value === null ? "—" : numberFormat.format(entry.value)}${entry.value !== null && chart.y_format === "percent" ? "%" : ""})`}
+                          {label(entry.model)}{chart.y !== null && ` (${entry.value === null ? "—" : formatValue(entry.value)}${entry.value !== null && chart.y_format === "percent" ? "%" : ""})`}
                         </div>
                       ))}
                     </td>

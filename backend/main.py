@@ -4,15 +4,16 @@ import math
 import os
 import re
 from contextlib import asynccontextmanager
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 from openai.types.chat import ChatCompletionMessageParam
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from analytics import ENABLED_PRODUCTS, PRODUCTS, DataSourceError, DataStore, QueryError, load_knowledge
 from databricks_store import DatabricksStore
@@ -62,6 +63,9 @@ PLANNER_PROMPT = """あなたはGSM 市場分析AIです。ユーザーの質問
 # 収録期間（実データの期間キーの最小〜最大）
 {coverage}
 
+# この会話の現在の見た目の設定（nullは標準）
+{style}
+
 # データセットの選択
 - 現在分析できる商品は {products} のみ。
   商品の指定がない質問は {products} を対象とし、商品を聞き返さない。
@@ -86,10 +90,13 @@ PLANNER_PROMPT = """あなたはGSM 市場分析AIです。ユーザーの質問
 # 出力形式
 必ず次のJSONオブジェクトだけを出力してください。
 {{
-  "action": "query" または "reply",
-  "reply": "action=replyのときの日本語の回答（Markdown可）。queryのときは空文字",
+  "action": "query"、"reply" または "style",
+  "reply": "action=reply・styleのときの日本語の回答（Markdown可）。queryのときは空文字",
+  "style": "見た目を変更する場合、変更するキーだけのオブジェクト。変更しなければnull",
+  "style_reset": "見た目をすべて標準に戻す場合true。それ以外false",
   "sql": "action=queryのときの{engine}のSQL（SELECT文1つ）",
   "title": "グラフ・表のタイトル（日本語、条件がわかるように）",
+  "integer_columns": "action=queryのとき、整数表示する台数・売上金額の結果列名の配列。対象がなければ空配列",
   "chart": {{
     "type": "bar | stacked_bar | stacked_bar_100 | line | pie | donut | marimekko | heatmap | trellis | map | model_map | price_map | hit_list | table",
     "x": "X軸（カテゴリ・期間）の列名",
@@ -103,6 +110,7 @@ PLANNER_PROMPT = """あなたはGSM 市場分析AIです。ユーザーの質問
     "row_dimensions": "model_mapの行区分の列名の配列。外側から順。それ以外はnull",
     "column_dimensions": "model_mapの列区分の列名の配列。外側から順。それ以外はnull",
     "model": "model_mapのセル内に並べるモデル名の列。それ以外はnull",
+    "brand_order": "price_mapのブランドの表示順が指定された場合、左から順にブランド名の配列。それ以外はnull",
     "rank_by": "hit_listのランキング指標（units または value）。それ以外はnull",
     "rank_limit": "hit_listの表示順位。指定がなければ10。それ以外はnull",
     "y_format": "number または percent",
@@ -121,6 +129,8 @@ PLANNER_PROMPT = """あなたはGSM 市場分析AIです。ユーザーの質問
 - 値の一覧が省略されている場合は、範囲だけで値の有無を断定せず、必要に応じてSQLで実データを確認する。
 - SQLは読み取り専用のSELECT（WITH可）1文のみ。テーブルはスキーマに記載のものだけを使う。
 - 列には英数字とアンダースコアの別名を付ける（例: month, brand, units, share_pct）。
+- integer_columnsには、SQLの最終結果に含まれる販売台数・販売数量・売上金額とそれらの差分の列名をすべて配列で指定する（例: ["units", "revenue"]）。ASP・平均単価・価格・為替レート・シェア・増減率・期間・型番などは含めない。該当列がなければ必ず空配列にする。
+- 台数・売上金額は画面表示時だけ四捨五入する。SQLの集計、順位、割合の計算や結果は丸めず、元の精度を保つ。
 - 結果はグラフ用の縦持ち（x列・series列・y列）にし、ORDER BYで表示順を指定する。期間は時系列順にする。
 - インチ帯・画面サイズを上から下に並べる行区分に使う場合、指定がなければ大きいサイズを上にし、不明区分を最後にする。数値のサイズは降順、文字列のインチ帯は先頭の数値を抽出して数値の降順とし、文字列の辞書順では並べない。ヒートマップ、トレリス、モデルマップなどの行区分に適用する。ユーザーが並び順を指定した場合はそれを優先する。横軸や積み上げ系列の順序はこのルールでは変更しない。
 - 金額・ASP・金額ベースのシェアや順位・価格帯は、指定がなければ現地通貨を使用する。会話または質問で米ドル・円・ユーロを指定された場合は、それぞれ VALUE_IN_USD / VALUE_IN_JPY / VALUE_IN_EUR と対応する PRICE_RANGE_IN_USD / PRICE_RANGE_IN_JPY / PRICE_RANGE_IN_EUR を使用し、表示する通貨を明記する。各行の換算済み金額を集計し、集計後に単一の為替レートを掛けない。指定された通貨が対象スキーマで利用できない場合や、それ以外の通貨を指定された場合は代用せず action=reply で説明する。現地通貨が異なる国を金額やASPで合算・比較する場合は、共通通貨の指定を聞き返す。数量のみの分析には通貨を求めない。
@@ -153,7 +163,9 @@ PLANNER_PROMPT = """あなたはGSM 市場分析AIです。ユーザーの質問
   指定がない場合の標準は行がサイズ帯・パネル、列が価格帯・ブランド、数値が販売数量。対象・期間・通貨など不明な条件は必要に応じて聞き返す。行・列の区分と数値はユーザーの指定を優先する。
   SQLは行区分・列区分・型番の組み合わせにつき1行の縦持ちとし、同じ組み合わせの値は元データから集計する。指定のない上位件数の制限や、型番・不明値の無断除外をしない。数値が未計算の場合はNULLを返す。
   contextに対象、期間、指標、価格帯の通貨、型番以外の集約区分を含む場合はその旨を記載する。
+  表示順はSQLのORDER BYに従う。価格帯を列にする場合、指定がなければ価格の低い順に左から並べる。価格帯のアルファベットコードは価格の高い順なので、低い順はコードの降順（例: O→A）とし、コード順と昇順を取り違えない。高い順の指定はコードの昇順とする。ユーザーが並び順を指定した場合はそれをORDER BYに反映する。
 - 「PriceMap」「プライスマップ」は固定形式の price_map。国は必ず1つ指定し、国や期間、粒度が不明なら聞き返す。現地通貨を標準とし、通貨が指定されたら指定通貨のモデル平均ASPと価格帯を使う。ブランドごとにモデル・ASP・数量・市場全体に対する数量シェア・金額シェア・パネルを表示する。
+  ブランドの並び順が指定されたらchart.brand_orderに左からの順でブランド名を指定する。順番だけの指定ではSQLでブランドを絞り込まず、指定外のブランドはその後に表示する。「指定したブランドのみ」と明示された場合は絞り込む。並び順が指定されていない場合はnullにする。綴りに疑いがある場合は実データのブランド名を確認し、判断できないまま別のブランドに置き換えない。
   SQLは価格帯判定用のラベル、市場全体の合計、ブランド・モデル・パネル別集計を1つの結果で返す。結果列は record_type, country, currency, price_band, brand, model, panel, units, value とする。
   record_typeはラベル行が'band'、市場全体の合計が'market'、モデル集計が'model'。band行には対象国の全収録期間の指定通貨に対応するPRICE_RANGE列を返す。market行はブランドを絞り込む前の対象国・期間・その他指定条件の市場全体。model行だけに表示ブランドなどの条件を適用し、1ブランド・モデル・パネルにつき1行とする。
   unitsとvalueはそれぞれSUM(UNITS)と指定通貨のVALUE列の合計。指定通貨を使う場合currencyには現地通貨コードでなく指定通貨コードを返す。必要な金額が一部でもNULLなら、その集計の金額はNULLにする。ASP・シェア・価格帯の割り当てはアプリ側で計算する。price_map.mdのSQL例に従い、国・通貨・列の整合性を保つ。
@@ -161,9 +173,25 @@ PLANNER_PROMPT = """あなたはGSM 市場分析AIです。ユーザーの質問
   SQLは各期間の市場全体の合計と、ブランド・モデル・パネル・解像度別の全件集計を1つの結果で返す。列は record_type, period, country, currency, brand, model, panel, resolution, units, value とする。
   record_typeは市場合計が'market'、モデル集計が'model'。periodは時系列順に並ぶ文字列（例: 2026-05）、countryとcurrencyは1国・1通貨。指定通貨を使う場合currencyには現地通貨コードでなく指定通貨コードを返す。unitsとvalueはSUM(UNITS)と指定通貨のVALUE列の合計。必要な金額が一部でもNULLなら、その集計の金額はNULLにする。
   market行には各期間の市場全体を1行ずつ返す。モデル・ブランド等を表示限定する場合も、その絞り込みはmodel行だけに適用し、市場合計からは除外しない。SQLで上位件数を制限しない。順位、ASP、シェア、上位合計と集約型番の除外はアプリ側で計算する。hit_list.mdの例に従う。
-- 会話の前の分析（SQL）を踏まえた追加の質問には、前のSQLを修正して答える。"""
+- 会話の前の分析（SQL）を踏まえた追加の質問には、前のSQLを修正して答える。
 
-REPAIR_PROMPT = """前回のSQLの実行でエラーになりました。エラー内容を踏まえてSQLを修正し、同じJSON形式で出力してください。
+# 見た目の指定
+- 色・配色・文字の大きさ・小数の桁数は、SQLではなくstyleで指定する。
+  見た目だけの変更（集計条件・指標・グラフの種類・軸・並び順は変えない）は action=style とし、sqlは空文字、replyに反映内容を1文で書く。直前のグラフを再集計せずに描き直す。
+  集計やグラフの変更と見た目の指定が同時にある場合は action=query とし、styleも指定する。
+- styleには今回変更するキーだけを含める。設定は同じ会話の以降のグラフに引き継がれるので、設定済みの値を繰り返さない。キーをnullにすると標準に戻す。すべて標準に戻す場合は style_reset=true とする。
+- 指定できるキー:
+  - palette: 全体の配色。default（標準）、vivid（鮮やか）、muted（落ち着いた色）、pastel（パステル）、monochrome（青の濃淡）、colorblind（色覚の多様性に配慮）。
+  - series_colors: 系列・ブランド・区分の名前から色へのオブジェクト（例: {{"SONY": "#e5484d"}}）。名前はデータの実際の値に合わせる。色は必ず#RRGGBBにする（例: 赤 #e5484d、青 #3d5afe、緑 #30a46c、黄 #f5b800、オレンジ #f76b15、紫 #8e4ec6、灰色 #8b8d98、黒 #1c2024）。指定済みの他の名前の色は引き継がれる。特定の名前の色だけを戻す場合はその名前の値をnullにする。
+  - heatmap_positive_color / heatmap_negative_color: ヒートマップの増加（増減がない場合は値の濃淡）と減少の色（#RRGGBB）。
+  - price_map_band_color: PriceMapで価格帯を交互に区別する黄色い背景の色（#RRGGBB）。「PriceMapの黄色い部分を水色に」のような指定に使う。色はすべての黄色い価格帯に適用し、白い価格帯には適用しない。nullで標準の薄い黄色に戻す。
+  - font_scale: グラフ・表の文字の倍率（0.5〜2、標準1）。「大きく」は現在の値の1.25倍、「小さく」は0.8倍を目安にする。
+  - number_decimals: 台数・売上金額以外の数値（ASPなど）の小数の桁数（0〜4）。台数・売上金額は常に整数で表示するため変更できない。
+  - percent_decimals: シェア・構成比・増減率などの%とptの小数の桁数（0〜4、標準1）。
+  - show_labels: グラフ上に数値ラベルを表示する場合はtrue、隠す場合はfalse。棒・折れ線・円では値を直接表示し、マリメッコでは区分のシェア、トレリスでは値、世界地図では国名の表示を切り替える。
+- 指定できない見た目（凡例の位置、グラフの大きさ、線の太さ、フォントの種類、画面全体の背景色など）や、台数・売上金額の小数表示を求められた場合は、action=replyで指定できる項目を伝える。"""
+
+REPAIR_PROMPT = """前回のSQLの実行でエラーになりました。エラー内容を踏まえてSQLを修正し、integer_columnsを含む同じJSON形式で出力してください。
 SQL:
 {sql}
 エラー:
@@ -175,6 +203,7 @@ SUMMARY_PROMPT = """あなたはGSM 市場分析AIです。SQLの集計結果を
 - 収録期間の最小〜最大は途中の期間がすべて存在する保証ではない。集計期間が特定できない場合は推測しない。
 - 主要なポイントを3〜5個の箇条書きで示す（上位・変化・特徴など）。
 - 数値は集計結果に含まれる値だけを使い、推測や捏造をしない。シェアは小数1桁の%、シェアの差はpt、相対変化率は%で表す。
+- 台数・販売数量・売上金額を文章に表示する場合は、集計後の値を小数第1位で四捨五入して整数で示す。結果に「__display」列がある場合は、その整数表示用の値を使う。ASPなどの平均単価やシェア・増減率は整数に丸めない。計算や比較には丸める前の値を使う。
 - グラフと表は画面に別途表示されるので、結果の全表やSQLを再掲しない。
 - 見出しは使わず、簡潔に書く。"""
 
@@ -193,8 +222,50 @@ class ChatMessage(BaseModel):
         return self
 
 
+HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+
+
+class ChartStyle(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    palette: Literal["default", "vivid", "muted", "pastel", "monochrome", "colorblind"] | None = None
+    series_colors: dict[str, str] | None = None
+    heatmap_positive_color: str | None = None
+    heatmap_negative_color: str | None = None
+    price_map_band_color: str | None = None
+    font_scale: float | None = Field(default=None, ge=0.5, le=2)
+    number_decimals: int | None = Field(default=None, ge=0, le=4)
+    percent_decimals: int | None = Field(default=None, ge=0, le=4)
+    show_labels: bool | None = Field(default=None, strict=True)
+
+    @field_validator("heatmap_positive_color", "heatmap_negative_color", "price_map_band_color")
+    @classmethod
+    def validate_color(cls, color: str | None) -> str | None:
+        if color is not None and not HEX_COLOR.fullmatch(color):
+            raise ValueError("Colors must be #RRGGBB.")
+        return None if color is None else color.lower()
+
+    @field_validator("series_colors")
+    @classmethod
+    def validate_series_colors(cls, colors: dict[str, str] | None) -> dict[str, str] | None:
+        if colors is None:
+            return None
+        if len(colors) > 200:
+            raise ValueError("Too many series colors.")
+        result: dict[str, str] = {}
+        for name, color in colors.items():
+            name = name.strip()
+            if not name or len(name) > 256 or not HEX_COLOR.fullmatch(color):
+                raise ValueError("Series colors must map names to #RRGGBB.")
+            if any(existing.lower() == name.lower() for existing in result):
+                raise ValueError("Duplicate series color names.")
+            result[name] = color.lower()
+        return result or None
+
+
 class ChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1, max_length=60)
+    style: ChartStyle | None = None
 
     @field_validator("messages")
     @classmethod
@@ -230,6 +301,7 @@ class ChartSpec(BaseModel):
     column_dimensions: list[str] | None = None
     model: str | None = None
     price_bands: list[str] | None = None
+    brand_order: list[str] | None = None
     warnings: list[str] | None = None
     price_country: str | None = None
     price_currency: str | None = None
@@ -253,11 +325,15 @@ class Analysis(BaseModel):
     row_count: int
     truncated: bool
     chart: ChartSpec
+    integer_columns: list[str] = Field(default_factory=list)
+    style: ChartStyle = Field(default_factory=ChartStyle)
 
 
 class ChatResponse(BaseModel):
     reply: str
     analysis: Analysis | None = None
+    style: ChartStyle = Field(default_factory=ChartStyle)
+    restyle: bool = False
 
 
 class AdminColumnSetting(BaseModel):
@@ -434,7 +510,17 @@ def normalize_chart(raw: Any, columns: list[str], rows: list[list[Any]]) -> Char
         if columns != PRICE_MAP_COLUMNS or not isinstance(context, str) or not context.strip():
             logger.warning("Invalid price map specification.")
             raise HTTPException(status_code=502, detail="PriceMapの指定を確認できませんでした。条件を明確にして再送信してください。")
-        return ChartSpec(type="price_map", context=context.strip())
+        brand_order = raw.get("brand_order")
+        if brand_order is not None:
+            if (not isinstance(brand_order, list) or len(brand_order) > 5000
+                    or any(not isinstance(brand, str) or not brand.strip() or len(brand) > 256 for brand in brand_order)):
+                logger.warning("Invalid price map brand order.")
+                raise HTTPException(status_code=502, detail="PriceMapのブランドの並び順を確認できませんでした。")
+            brand_order = [brand.strip() for brand in brand_order]
+            if len({brand.lower() for brand in brand_order}) != len(brand_order):
+                logger.warning("Duplicate brands in price map brand order.")
+                raise HTTPException(status_code=502, detail="PriceMapのブランドの並び順が重複しています。")
+        return ChartSpec(type="price_map", context=context.strip(), brand_order=brand_order)
     if chart_type == "model_map":
         if not rows:
             return ChartSpec(y_format=y_format)
@@ -696,11 +782,19 @@ def complete(client: OpenAI, deployment: str, messages: list[ChatCompletionMessa
     return content
 
 
-def summary_input(question: str, title: str, result: dict[str, Any], coverage: str = "") -> str:
-    lines = [",".join(result["columns"])]
+def summary_input(
+    question: str, title: str, result: dict[str, Any], coverage: str = "", integer_columns: list[str] | None = None
+) -> str:
+    display_columns = integer_columns or []
+    display_indexes = [result["columns"].index(column) for column in display_columns]
+    lines = [",".join([*result["columns"], *(f"{column}__display" for column in display_columns)])]
     size = len(lines[0])
     for row in result["rows"]:
-        line = ",".join("" if value is None else str(value) for value in row)
+        display_values = [
+            None if row[index] is None else int(Decimal(str(row[index])).to_integral_value(rounding=ROUND_HALF_UP))
+            for index in display_indexes
+        ]
+        line = ",".join("" if value is None else str(value) for value in [*row, *display_values])
         size += len(line) + 1
         if size > MAX_SUMMARY_CHARS:
             break
@@ -715,7 +809,73 @@ def summary_input(question: str, title: str, result: dict[str, Any], coverage: s
         hit_totals = ("\n各期間の市場全体と表示上位の合計（units=数量、value=金額）:\n"
                       + json.dumps(result["hit_periods"], ensure_ascii=False)
                       + "\n注意: " + " / ".join(result["hit_warnings"]) + "\n")
-    return f"質問: {question}\n分析タイトル: {title}\n{period}実行SQL:\n{result['sql']}\n{hit_totals}\n集計結果（CSV）:\n" + "\n".join(lines) + note
+    display_column_names = ", ".join(display_columns) or "なし"
+    return (f"質問: {question}\n分析タイトル: {title}\n{period}実行SQL:\n{result['sql']}\n"
+            f"台数・金額として整数表示する列: {display_column_names}\n"
+            f"{hit_totals}\n集計結果（CSV、元の値と整数表示用の__display列）:\n" + "\n".join(lines) + note)
+
+
+def normalize_integer_columns(raw: Any, columns: list[str], rows: list[list[Any]], chart: ChartSpec) -> list[str]:
+    def invalid(reason: str) -> NoReturn:
+        logger.warning("Invalid integer display columns: %s", reason)
+        raise HTTPException(status_code=502, detail="台数・金額の表示形式を確認できませんでした。再送信してください。")
+
+    if not isinstance(raw, list):
+        invalid("expected an array")
+    lookup = {column.lower(): column for column in columns}
+    result: list[str] = []
+    for name in raw:
+        column = lookup.get(name.lower()) if isinstance(name, str) else None
+        if not column or column in result:
+            invalid("unknown or duplicate column")
+        if (column == chart.y and chart.y_format == "percent") or column == chart.change:
+            invalid("percentage or change-rate column")
+        index = columns.index(column)
+        if any(row[index] is not None and (isinstance(row[index], bool) or not isinstance(row[index], (int, float)))
+               for row in rows):
+            invalid("non-numeric column")
+        result.append(column)
+    return result
+
+
+def apply_style_patch(current: ChartStyle, patch: Any, reset: Any = False) -> tuple[ChartStyle, list[str]]:
+    """Merge the planner's partial style into the conversation style, skipping invalid keys."""
+    values = {} if reset is True else current.model_dump()
+    applied = ["reset"] if reset is True else []
+    if patch is None:
+        return ChartStyle(**values), applied
+    if not isinstance(patch, dict):
+        logger.warning("Ignored a non-object style patch.")
+        return ChartStyle(**values), applied
+    for key, value in patch.items():
+        if key not in ChartStyle.model_fields:
+            logger.warning("Ignored an unknown style key: %s", key)
+            continue
+        if key == "series_colors" and isinstance(value, dict):
+            colors = dict(values.get("series_colors") or {})
+            changed = False
+            for name, color in value.items():
+                if not isinstance(name, str) or not name.strip() or not (
+                        color is None or (isinstance(color, str) and HEX_COLOR.fullmatch(color))):
+                    logger.warning("Ignored an invalid series color.")
+                    continue
+                for existing in [existing for existing in colors if existing.lower() == name.strip().lower()]:
+                    del colors[existing]
+                if color is not None:
+                    colors[name.strip()] = color
+                changed = True
+            if not changed:
+                continue
+            value = colors or None
+        candidate = {**values, key: value}
+        try:
+            ChartStyle(**candidate)
+        except ValidationError:
+            logger.warning("Ignored an invalid style value for %s.", key)
+            continue
+        values = candidate
+        applied.append(key)
+    return ChartStyle(**values), applied
 
 
 def run_analysis(client: OpenAI, deployment: str, request: ChatRequest) -> ChatResponse:
@@ -741,6 +901,7 @@ def run_analysis(client: OpenAI, deployment: str, request: ChatRequest) -> ChatR
         knowledge=load_knowledge(KNOWLEDGE_DIR, remote_documents) or "（なし）",
         schema=schema,
         coverage=coverage or "（期間キーの収録範囲を取得できません。スキーマの値とナレッジを確認すること）",
+        style=json.dumps((request.style or ChartStyle()).model_dump(), ensure_ascii=False),
     )
     conversation: list[ChatCompletionMessageParam] = [{"role": "system", "content": system}, *history_messages(request)]
 
@@ -751,11 +912,21 @@ def run_analysis(client: OpenAI, deployment: str, request: ChatRequest) -> ChatR
         logger.warning("Planner output could not be parsed: %s", error)
         raise HTTPException(status_code=502, detail="AIの応答を解釈できませんでした。質問を言い換えて再送信してください。") from error
 
+    style, applied_style = apply_style_patch(request.style or ChartStyle(), plan.get("style"), plan.get("style_reset"))
+    if plan.get("action") == "style":
+        if not applied_style:
+            return ChatResponse(
+                reply="指定された見た目を反映できませんでした。色・配色・文字の大きさ・小数の桁数・数値ラベルを指定してください。",
+                style=request.style or ChartStyle(),
+            )
+        reply = plan.get("reply") if isinstance(plan.get("reply"), str) and plan["reply"].strip() else "見た目を変更しました。"
+        return ChatResponse(reply=reply, style=style, restyle=True)
+
     if plan.get("action") != "query" or not isinstance(plan.get("sql"), str) or not plan["sql"].strip():
         reply = plan.get("reply") if isinstance(plan.get("reply"), str) else ""
         if not reply.strip():
             raise HTTPException(status_code=502, detail="AIから空の応答が返されました。再送信してください。")
-        return ChatResponse(reply=reply)
+        return ChatResponse(reply=reply, style=style)
 
     try:
         result = datastore.run_query(plan["sql"], snapshot)
@@ -801,6 +972,30 @@ def run_analysis(client: OpenAI, deployment: str, request: ChatRequest) -> ChatR
         chart.hit_periods = [HitListPeriod(**period) for period in hit_periods]
         chart.warnings = hit_warnings
         chart.hit_country, chart.hit_currency = result["hit_country"], result["hit_currency"]
+    if chart.type == "price_map":
+        integer_columns = ["units"]
+    elif chart.type == "hit_list":
+        integer_columns = ["units", "value"]
+    else:
+        try:
+            integer_columns = normalize_integer_columns(plan.get("integer_columns"), result["columns"], result["rows"], chart)
+        except HTTPException:
+            classification = [
+                *conversation,
+                {"role": "assistant", "content": json.dumps(plan, ensure_ascii=False)},
+                {"role": "user", "content": (
+                    "integer_columnsを確認できませんでした。実行済みSQLは変更せず、最終結果の列だけから"
+                    "整数表示する台数・売上金額の列を選んでください。ASPやシェア・増減率は除外します。"
+                    '該当がなければ空配列とし、{"integer_columns": [...]} のJSONだけを返してください。'
+                    f"\n最終結果の列: {json.dumps(result['columns'], ensure_ascii=False)}"
+                )},
+            ]
+            try:
+                corrected = parse_json_object(complete(client, deployment, classification, json_mode=True))
+            except PlanError as error:
+                logger.warning("Integer display column response could not be parsed: %s", error)
+                raise HTTPException(status_code=502, detail="台数・金額の表示形式を確認できませんでした。再送信してください。") from error
+            integer_columns = normalize_integer_columns(corrected.get("integer_columns"), result["columns"], result["rows"], chart)
     question = request.messages[-1].content
     if chart.type == "hit_list" and result["row_count"] == 0:
         reply = "条件に該当するランキング対象モデルがありませんでした。市場全体の合計を表示します。"
@@ -812,12 +1007,13 @@ def run_analysis(client: OpenAI, deployment: str, request: ChatRequest) -> ChatR
             deployment,
             [
                 {"role": "system", "content": SUMMARY_PROMPT},
-                {"role": "user", "content": summary_input(question, title, result, coverage)},
+                {"role": "user", "content": summary_input(question, title, result, coverage, integer_columns)},
             ],
         )
     return ChatResponse(
         reply=reply,
-        analysis=Analysis(title=title, chart=chart, **result),
+        analysis=Analysis(title=title, chart=chart, integer_columns=integer_columns, style=style, **result),
+        style=style,
     )
 
 

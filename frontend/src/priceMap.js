@@ -21,7 +21,15 @@ export function buildPriceMap(analysis) {
       return b[unitIndex] - a[unitIndex];
     });
   }
+  const normalizeBrand = (brand) => typeof brand === "string" ? brand.trim().toLowerCase() : null;
+  const brandOrder = chart.brand_order ?? [];
+  const order = new Map(brandOrder.map((brand, index) => [normalizeBrand(brand), index]));
+  const orderedBrands = [...brands.values()];
+  const present = new Set(orderedBrands.map(normalizeBrand));
+  orderedBrands.sort((a, b) => (order.get(normalizeBrand(a)) ?? brandOrder.length)
+    - (order.get(normalizeBrand(b)) ?? brandOrder.length));
+  const missingBrands = brandOrder.filter((brand) => !present.has(normalizeBrand(brand)));
   const bands = [...chart.price_bands];
   if (rows.some((row) => row[bandIndex] === null)) bands.push(null);
-  return { brands: [...brands.values()], bands, cells };
+  return { brands: orderedBrands, bands, cells, missingBrands };
 }

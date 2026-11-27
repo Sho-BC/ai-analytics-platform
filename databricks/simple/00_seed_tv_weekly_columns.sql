@@ -28,7 +28,7 @@ FROM VALUES
   (21, 'BRAND_ALL', 'STRING', '型番に対応するブランド。TRADEBRAND=小規模・非メジャーブランド'),
   (22, 'CURVED', 'STRING', '画面の形状（NOT CURVED / CURVED / BENDABLE）'),
   (23, 'RESOLUTION', 'STRING', '画面解像度（2K / 4K / 8K、n.a.=不明）'),
-  (24, 'DISPLAY_SIZE', 'DOUBLE', '画面サイズ（インチ）'),
+  (24, 'DISPLAY_SIZE', 'STRING', '画面サイズ（インチ）'),
   (25, 'REFRESH_RATE', 'STRING', 'リフレッシュレート（例: 120Hz）'),
   (26, 'SERIES', 'STRING', '製品シリーズ名称。n.a.=不明'),
   (27, 'LINE_UP_YEAR', 'STRING', 'モデルのリリース年。n.a.=不明'),

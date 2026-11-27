@@ -3,6 +3,8 @@ import { geoNaturalEarth1, geoPath } from "d3-geo";
 import { feature } from "topojson-client";
 import atlas from "world-atlas/countries-110m.json";
 import { buildWorldMap } from "./worldMap.js";
+import { colorAssigner, customColor, formatPercent, scaledFont } from "./chartStyle.js";
+import WithLegend from "./WithLegend.jsx";
 
 const countries = feature(atlas, atlas.objects.countries).features;
 const mapWidth = 1100;
@@ -23,7 +25,7 @@ function sectorPath(x, y, radius, start, end) {
   return `M ${x} ${y} L ${x1} ${y1} A ${radius} ${radius} 0 ${end - start > Math.PI ? 1 : 0} 1 ${x2} ${y2} Z`;
 }
 
-function MapViewport({ analysis, data, palette, formatValue, zoomLevels, selected, onSelect, expanded = false, onExpand }) {
+function MapViewport({ analysis, data, st, formatValue, zoomLevels, selected, onSelect, expanded = false, onExpand }) {
   const scrollRef = useRef(null);
   const [availableWidth, setAvailableWidth] = useState(720);
   const [availableHeight, setAvailableHeight] = useState(380);
@@ -31,9 +33,11 @@ function MapViewport({ analysis, data, palette, formatValue, zoomLevels, selecte
   const [fitToView, setFitToView] = useState(true);
   const scale = fitToView ? Math.min(1, availableWidth / mapWidth, availableHeight / mapHeight) : zoom;
   const maximum = Math.max(0, ...data.items.map((item) => item.total));
-  const colors = new Map(data.seriesNames.map(([key], index) => [
-    key, index < palette.length ? palette[index] : `hsl(${(index * 137.508) % 360} 65% 45%)`,
-  ]));
+  const colorFor = colorAssigner(st, { fallback: (index) => `hsl(${(index * 137.508) % 360} 65% 45%)` });
+  const colors = new Map(data.seriesNames.map(([key, name]) => [key, colorFor(name)]));
+  const bubbleColor = customColor(st, analysis.chart.y) ?? (st.paletteName === "default" ? null : st.palette[0]);
+  const share = (value, total) => formatPercent(100 * value / total, st);
+  const legendPosition = st.legend ?? "top";
   const remaining = (item) => Math.max(0, item.total - [...item.pieces.values()].reduce((sum, value) => sum + value, 0));
   const hasRemainder = analysis.chart.map_mode === "pie"
     && data.items.some((item) => remaining(item) > Math.max(1e-8, item.total * 1e-8));
@@ -87,7 +91,7 @@ function MapViewport({ analysis, data, palette, formatValue, zoomLevels, selecte
         <title>{markerLabel}</title>
         <circle cx={x} cy={y} r={Math.max(radius, 8)} fill="transparent" />
         {analysis.chart.map_mode === "bubble" ? (
-          <circle cx={x} cy={y} r={radius || 2} fill={radius ? "#3d5afe99" : "#fff"} stroke="#263cc1" strokeWidth="1.5" />
+          <circle cx={x} cy={y} r={radius || 2} fill={radius ? `${bubbleColor ?? "#3d5afe"}99` : "#fff"} stroke={bubbleColor ?? "#263cc1"} strokeWidth="1.5" />
         ) : radius === 0 ? (
           <circle cx={x} cy={y} r="2" fill="#fff" stroke="#64748b" />
         ) : parts.filter((part) => part.value > 0).map((part) => {
@@ -95,25 +99,29 @@ function MapViewport({ analysis, data, palette, formatValue, zoomLevels, selecte
           const sweep = Math.min(2 * Math.PI - start, 2 * Math.PI * part.value / item.total);
           angle += sweep;
           const fill = part.key === otherKey ? "#b8bcc6" : colors.get(part.key);
-          const title = `${label(item.name)}・${label(part.name)}: ${formatValue(part.value, analysis.chart.y_format)} (${(100 * part.value / item.total).toFixed(1)}%)`;
+          const title = `${label(item.name)}・${label(part.name)}: ${formatValue(part.value, analysis.chart.y_format, part.key === otherKey ? analysis.chart.y : analysis.chart.slice)} (${share(part.value, item.total)})`;
           return sweep >= 2 * Math.PI - 1e-8
             ? <circle key={part.key} cx={x} cy={y} r={radius} fill={fill} stroke="#fff"><title>{title}</title></circle>
             : <path key={part.key} d={sectorPath(x, y, radius, start, angle)} fill={fill} stroke="#fff" strokeWidth="0.8"><title>{title}</title></path>;
         })}
-        <text x={x} y={y + Math.max(radius, 2) + 13} textAnchor="middle" fontSize="11" fill="#19253e" className="world-map-label">{label(item.name)}</text>
+        {st.showLabels !== false && (
+          <text x={x} y={y + Math.max(radius, 2) + 13 * st.fontScale} textAnchor="middle" fontSize={scaledFont(11, st)} fill="#19253e" className="world-map-label">{label(item.name)}</text>
+        )}
       </g>
     );
   }
 
+  const legend = analysis.chart.map_mode === "pie" ? (
+    <ul className="marimekko-legend world-map-legend" aria-label={`${analysis.chart.series}の凡例`} style={{ fontSize: scaledFont(12, st) }}>
+      {data.seriesNames.map(([key, name]) => <li key={key}><i style={{ background: colors.get(key) }} />{label(name)}</li>)}
+      {hasRemainder && <li><i style={{ background: "#b8bcc6" }} />その他（非表示）</li>}
+    </ul>
+  ) : null;
+
   return (
     <div className="world-map">
       <p className="heatmap-context">{analysis.chart.context}</p>
-      {analysis.chart.map_mode === "pie" && (
-        <ul className="marimekko-legend world-map-legend" aria-label={`${analysis.chart.series}の凡例`}>
-          {data.seriesNames.map(([key, name]) => <li key={key}><i style={{ background: colors.get(key) }} />{label(name)}</li>)}
-          {hasRemainder && <li><i style={{ background: "#b8bcc6" }} />その他（非表示）</li>}
-        </ul>
-      )}
+      {legendPosition === "top" && legend}
       <div className="chart-viewport-toolbar">
         <div className="marimekko-controls" aria-label="地図の表示倍率">
           <button type="button" className={`marimekko-fit ${fitToView ? "active" : ""}`} aria-pressed={fitToView} onClick={showWholeMap}>全体を表示</button>
@@ -123,14 +131,17 @@ function MapViewport({ analysis, data, palette, formatValue, zoomLevels, selecte
           {!expanded && <button type="button" className="marimekko-expand" onClick={onExpand}>拡大して見る</button>}
         </div>
       </div>
+      <WithLegend position={legendPosition === "top" ? "none" : legendPosition} legend={legend}>
       <div className="chart-viewport-scroll world-map-scroll" ref={scrollRef} tabIndex={0} role="region"
-        aria-label="世界地図。左右・上下にスクロールできます。">
+        aria-label="世界地図。左右・上下にスクロールできます。"
+        style={st.height && !expanded ? { height: st.height } : undefined}>
         <svg width={mapWidth * scale} height={mapHeight * scale} viewBox={`0 0 ${mapWidth} ${mapHeight}`} role="img" aria-label={`${analysis.title}の世界地図`}>
           <path d={path({ type: "Sphere" })} fill="#f3f7fc" stroke="#d7dff1" />
           {countryPaths.map((country) => <path key={country.id} d={country.path} fill="#e1e6ed" stroke="#fff" strokeWidth="0.6" />)}
           {[...data.items].sort((a, b) => b.total - a.total).map(marker)}
         </svg>
       </div>
+      </WithLegend>
       <p className="heatmap-legend">
         円の面積は値に比例します。0は点で示します。最大値：{formatValue(maximum, analysis.chart.y_format)}。地点は概算です。
         {analysis.chart.x !== analysis.chart.location && " 広域の位置は対象国・地域の代表点の平均です。"}
@@ -160,10 +171,10 @@ function MapViewport({ analysis, data, palette, formatValue, zoomLevels, selecte
             <ul>
               {data.seriesNames.filter(([key]) => selectedItem.pieces.has(key)).map(([key, name]) => {
                 const value = selectedItem.pieces.get(key);
-                return <li key={key}>{label(name)}：{formatValue(value, analysis.chart.y_format)}（{selectedItem.total ? `${(100 * value / selectedItem.total).toFixed(1)}%` : "算出不可"}）</li>;
+                return <li key={key}>{label(name)}：{formatValue(value, analysis.chart.y_format, analysis.chart.slice)}（{selectedItem.total ? share(value, selectedItem.total) : "算出不可"}）</li>;
               })}
               {remaining(selectedItem) > Math.max(1e-8, selectedItem.total * 1e-8) && (
-                <li>その他（非表示）：{formatValue(remaining(selectedItem), analysis.chart.y_format)}（{(100 * remaining(selectedItem) / selectedItem.total).toFixed(1)}%）</li>
+                <li>その他（非表示）：{formatValue(remaining(selectedItem), analysis.chart.y_format)}（{share(remaining(selectedItem), selectedItem.total)}）</li>
               )}
             </ul>
           )}
@@ -173,12 +184,12 @@ function MapViewport({ analysis, data, palette, formatValue, zoomLevels, selecte
   );
 }
 
-export default function WorldMap({ analysis, palette, formatValue, zoomLevels }) {
+export default function WorldMap({ analysis, st, formatValue, zoomLevels }) {
   const dialogRef = useRef(null);
   const [expanded, setExpanded] = useState(false);
   const [selected, setSelected] = useState(null);
   const data = useMemo(() => buildWorldMap(analysis, countries), [analysis]);
-  const props = { analysis, data, palette, formatValue, zoomLevels, selected, onSelect: setSelected };
+  const props = { analysis, data, st, formatValue, zoomLevels, selected, onSelect: setSelected };
   function openDialog() {
     setExpanded(true);
     dialogRef.current?.showModal();

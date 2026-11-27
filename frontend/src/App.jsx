@@ -166,6 +166,7 @@ function AdminLogin({ onLogin, onClose, triggerRef }) {
 export default function App() {
   const [mode, setMode] = useState("chat");
   const [messages, setMessages] = useState([]);
+  const [chartStyle, setChartStyle] = useState(null);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState(null);
   const [error, setError] = useState("");
@@ -258,6 +259,7 @@ export default function App() {
             const message = analysis?.sql ? { role, content: text, sql: analysis.sql } : { role, content: text };
             return interrupted ? [message, { role: "assistant", content: interrupted }] : [message];
           }),
+          style: chartStyle,
         }),
         signal: controller.signal,
       });
@@ -265,7 +267,13 @@ export default function App() {
       if (typeof payload.reply !== "string" || !payload.reply.trim()) {
         throw new Error("AIから有効な応答が返されませんでした。もう一度お試しください。");
       }
-      setMessages([...nextMessages, { role: "assistant", content: payload.reply, analysis: payload.analysis ?? null }]);
+      if (payload.style && typeof payload.style === "object") setChartStyle(payload.style);
+      // A style-only answer redraws the latest chart without re-running its SQL.
+      const previous = payload.restyle && !payload.analysis
+        ? [...nextMessages].reverse().find((message) => message.analysis)?.analysis
+        : null;
+      const analysis = payload.analysis ?? (previous ? { ...previous, style: payload.style } : null);
+      setMessages([...nextMessages, { role: "assistant", content: payload.reply, analysis }]);
     } catch (failure) {
       const cancelled = failure.name === "AbortError";
       setMessages([...messages, { role: "user", content, interrupted: cancelled ? "回答は中止されました。" : "エラーのため回答はありません。" }]);
@@ -284,6 +292,7 @@ export default function App() {
     if (busy) return;
     setMode("chat");
     setMessages([]);
+    setChartStyle(null);
     setDraft("");
     setError("");
     setSettingsOpen(false);
