@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { buildPriceMap } from "./priceMap.js";
 import { formatInteger } from "./numberFormat.js";
-import { formatNumber, formatPercent, readableText, resolveStyle } from "./chartStyle.js";
+import { formatNumber, formatPercent, percentDigits, readableText, resolveStyle } from "./chartStyle.js";
 
 const fields = [
   ["model", "Model"], ["asp", "ASP"], ["units", "Unit"],
@@ -21,13 +21,43 @@ function display(value, field, st) {
   return label(value);
 }
 
+const changeFields = { asp: ["asp_change_pct", "%"], units: ["units_change_pct", "%"],
+  unit_share: ["unit_share_diff", "pt"], value_share: ["value_share_diff", "pt"] };
+const statusLabels = { new: "新規", band_changed: "価格帯変更" };
+
+function Change({ value, suffix, st }) {
+  if (value === null || value === undefined) return <span className="price-map-change">—</span>;
+  const digits = percentDigits(st);
+  const rounded = Number(value.toFixed(digits));
+  if (rounded === 0) return <span className="price-map-change">{`${(0).toFixed(digits)}${suffix}`}</span>;
+  const color = `rgb(${(rounded > 0 ? st.positive : st.negative).join(",")})`;
+  return <span className="price-map-change" style={{ color }}>{`${rounded > 0 ? "+" : "−"}${Math.abs(rounded).toFixed(digits)}${suffix}`}</span>;
+}
+
+function cellContent(row, field, indexes, st, comparing) {
+  const main = display(row[indexes.get(field)], field, st);
+  if (!comparing) return main;
+  if (field === "model") {
+    const status = statusLabels[row[indexes.get("compare_status")]];
+    return <>{main}{status && <span className="price-map-status">{status}</span>}</>;
+  }
+  const change = changeFields[field];
+  if (!change || row[indexes.get("compare_status")] === "new") return main;
+  return <>{main}<Change value={row[indexes.get(change[0])]} suffix={change[1]} st={st} /></>;
+}
+
 function PriceMapTable({ analysis, data, zoom, setZoom, expanded = false, onExpand }) {
-  const indexes = new Map(fields.map(([field]) => [field, analysis.columns.indexOf(field)]));
+  const comparing = analysis.columns.includes("compare_status");
+  const indexes = new Map([...fields.map(([field]) => field), ...Object.values(changeFields).map(([field]) => field), "compare_status"]
+    .map((field) => [field, analysis.columns.indexOf(field)]));
   const st = resolveStyle(analysis.style);
   return (
     <div className="price-map">
       <p className="heatmap-context">{analysis.chart.context}</p>
       <p className="heatmap-context">国・地域：{analysis.chart.price_country}、通貨：{analysis.chart.price_currency}。価格帯は表示通貨によるモデル平均ASPで判定。シェアの分母は対象市場全体。</p>
+      {comparing && (
+        <p className="heatmap-context">比較基準：{analysis.chart.compare_label}。各数値の下に差分を表示（Unit・ASPは増減率、Shareはpt差）。価格帯は当期のASPで判定。</p>
+      )}
       {analysis.chart.warnings?.map((warning) => <p className="world-map-warning" role="status" key={warning}>{warning}</p>)}
       {data.missingBrands.length > 0 && (
         <p className="world-map-warning" role="status">指定したブランドが表示結果にありません：{data.missingBrands.join("、")}。</p>
@@ -71,7 +101,7 @@ function PriceMapTable({ analysis, data, zoom, setZoom, expanded = false, onExpa
                     {brandCells.flatMap((cell, brandIndex) => fields.map(([field]) => {
                       const row = cell[index];
                       return <td key={JSON.stringify([data.brands[brandIndex], field])} className={["asp", "units", "unit_share", "value_share"].includes(field) ? "numeric" : undefined}>
-                        {row ? display(row[indexes.get(field)], field, st) : ""}
+                        {row ? cellContent(row, field, indexes, st, comparing) : ""}
                       </td>;
                     }))}
                   </tr>
@@ -81,7 +111,7 @@ function PriceMapTable({ analysis, data, zoom, setZoom, expanded = false, onExpa
           })}
         </table>
       </div>
-      <p className="heatmap-legend">「—」は算出できない値。空欄は該当するモデルがありません。</p>
+      <p className="heatmap-legend">「—」は算出できない値。空欄は該当するモデルがありません。{comparing && <>差分の文字色：<span style={{ color: `rgb(${st.positive.join(",")})` }}>増加</span>／<span style={{ color: `rgb(${st.negative.join(",")})` }}>減少</span>。</>}</p>
     </div>
   );
 }

@@ -22,7 +22,7 @@ from knowledge_admin import (
     DatabricksKnowledgeAdmin,
     KnowledgeAdminError,
 )
-from price_map import RESULT_COLUMNS as PRICE_MAP_COLUMNS, prepare_price_map
+from price_map import COMPARE_COLUMNS as PRICE_MAP_COMPARE_COLUMNS, RESULT_COLUMNS as PRICE_MAP_COLUMNS, prepare_price_map
 from hit_list import RESULT_COLUMNS as HIT_LIST_COLUMNS, prepare_hit_list
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -111,6 +111,7 @@ PLANNER_PROMPT = """あなたはGSM 市場分析AIです。ユーザーの質問
     "column_dimensions": "model_mapの列区分の列名の配列。外側から順。それ以外はnull",
     "model": "model_mapのセル内に並べるモデル名の列。それ以外はnull",
     "brand_order": "price_mapのブランドの表示順が指定された場合、左から順にブランド名の配列。それ以外はnull",
+    "compare_label": "price_mapで比較が指定された場合の比較基準の表示名（例: 前月比（2026年9月））。それ以外はnull",
     "rank_by": "hit_listのランキング指標（units または value）。それ以外はnull",
     "rank_limit": "hit_listの表示順位。指定がなければ10。それ以外はnull",
     "y_format": "number または percent",
@@ -169,6 +170,7 @@ PLANNER_PROMPT = """あなたはGSM 市場分析AIです。ユーザーの質問
   SQLは価格帯判定用のラベル、市場全体の合計、ブランド・モデル・パネル別集計を1つの結果で返す。結果列は record_type, country, currency, price_band, brand, model, panel, units, value とする。
   record_typeはラベル行が'band'、市場全体の合計が'market'、モデル集計が'model'。band行には対象国の全収録期間の指定通貨に対応するPRICE_RANGE列を返す。market行はブランドを絞り込む前の対象国・期間・その他指定条件の市場全体。model行だけに表示ブランドなどの条件を適用し、1ブランド・モデル・パネルにつき1行とする。
   unitsとvalueはそれぞれSUM(UNITS)と指定通貨のVALUE列の合計。指定通貨を使う場合currencyには現地通貨コードでなく指定通貨コードを返す。必要な金額が一部でもNULLなら、その集計の金額はNULLにする。ASP・シェア・価格帯の割り当てはアプリ側で計算する。price_map.mdのSQL例に従い、国・通貨・列の整合性を保つ。
+  前月比・前年同月比・前週比・前年同週比・指定期間との比較を求められた場合だけ、結果列の末尾にperiod列を加え、market行とmodel行を当期は'current'、比較期間は'previous'で返す（band行はNULL）。比較期間は当期と同じ粒度に限り、基準が曖昧なら聞き返す。chart.compare_labelに比較基準と比較期間を記載し、contextにも比較期間を書く。比較の指定がなければperiod列とcompare_labelを使わない。
 - 「ヒットリスト」「売れ筋モデルのランキング」は hit_list。国は必ず1つ指定し、国・期間・粒度・数量か金額かが不明なら聞き返す。rank_byは数量ならunits、売上金額ならvalue。通貨は現地通貨を標準とし、指定があればその通貨を使う。rank_limitは指定がなければ10。同順位はすべて含める。
   SQLは各期間の市場全体の合計と、ブランド・モデル・パネル・解像度別の全件集計を1つの結果で返す。列は record_type, period, country, currency, brand, model, panel, resolution, units, value とする。
   record_typeは市場合計が'market'、モデル集計が'model'。periodは時系列順に並ぶ文字列（例: 2026-05）、countryとcurrencyは1国・1通貨。指定通貨を使う場合currencyには現地通貨コードでなく指定通貨コードを返す。unitsとvalueはSUM(UNITS)と指定通貨のVALUE列の合計。必要な金額が一部でもNULLなら、その集計の金額はNULLにする。
@@ -305,6 +307,7 @@ class ChartSpec(BaseModel):
     warnings: list[str] | None = None
     price_country: str | None = None
     price_currency: str | None = None
+    compare_label: str | None = None
     rank_by: Literal["units", "value"] | None = None
     rank_limit: int | None = None
     hit_periods: list[HitListPeriod] | None = None
@@ -507,9 +510,16 @@ def normalize_chart(raw: Any, columns: list[str], rows: list[list[Any]]) -> Char
         if not rows:
             return ChartSpec(y_format=y_format)
         context = raw.get("context")
-        if columns != PRICE_MAP_COLUMNS or not isinstance(context, str) or not context.strip():
+        if columns not in (PRICE_MAP_COLUMNS, PRICE_MAP_COMPARE_COLUMNS) or not isinstance(context, str) or not context.strip():
             logger.warning("Invalid price map specification.")
             raise HTTPException(status_code=502, detail="PriceMapの指定を確認できませんでした。条件を明確にして再送信してください。")
+        compare_label = None
+        if columns == PRICE_MAP_COMPARE_COLUMNS:
+            compare_label = raw.get("compare_label")
+            if not isinstance(compare_label, str) or not compare_label.strip() or len(compare_label) > 200:
+                logger.warning("Invalid price map comparison label.")
+                raise HTTPException(status_code=502, detail="PriceMapの比較基準を確認できませんでした。条件を明確にして再送信してください。")
+            compare_label = compare_label.strip()
         brand_order = raw.get("brand_order")
         if brand_order is not None:
             if (not isinstance(brand_order, list) or len(brand_order) > 5000
@@ -520,7 +530,7 @@ def normalize_chart(raw: Any, columns: list[str], rows: list[list[Any]]) -> Char
             if len({brand.lower() for brand in brand_order}) != len(brand_order):
                 logger.warning("Duplicate brands in price map brand order.")
                 raise HTTPException(status_code=502, detail="PriceMapのブランドの並び順が重複しています。")
-        return ChartSpec(type="price_map", context=context.strip(), brand_order=brand_order)
+        return ChartSpec(type="price_map", context=context.strip(), brand_order=brand_order, compare_label=compare_label)
     if chart_type == "model_map":
         if not rows:
             return ChartSpec(y_format=y_format)
@@ -771,7 +781,12 @@ def history_messages(request: ChatRequest) -> list[ChatCompletionMessageParam]:
 
 
 def complete(client: OpenAI, deployment: str, messages: list[ChatCompletionMessageParam], json_mode: bool = False) -> str:
-    options: dict[str, Any] = {"model": deployment, "messages": messages, "max_completion_tokens": 4096}
+    options: dict[str, Any] = {
+        "model": deployment,
+        "messages": messages,
+        "max_completion_tokens": 4096,
+        "reasoning_effort": "medium",
+    }
     if json_mode:
         options["response_format"] = {"type": "json_object"}
     completion = client.chat.completions.create(**options)

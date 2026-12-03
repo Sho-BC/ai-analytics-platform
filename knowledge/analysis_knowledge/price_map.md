@@ -96,3 +96,55 @@ FROM models
 chart: `{"type":"price_map","context":"日本、2025年2月、米ドルのモデル平均ASP。シェアの分母は日本TV市場全体"}`
 
 各行の米ドル換算済み金額を合計する。指定通貨の価格帯は現地通貨のCURRENCYで絞らず、対象国の該当 `PRICE_RANGE` から取得する。
+
+## 前期比較
+
+- 前月比・前年同月比・前週比・前年同週比・指定期間との比較を求められた場合だけ、結果列の末尾に `period` を加える。`market` と `model` 行は当期を `current`、比較期間を `previous` とし、`band` 行は `NULL` とする。比較の指定がなければ `period` 列を付けない。
+- 比較基準の例: 前月比は前月の `YEARMONTH`、前年同月比は `YEARMONTH - 100`、前週比は前週の `YEARWEEK`（第1週は前年の最終週）、前年同週比は `YEARWEEK - 100`。比較期間は当期と同じ粒度（月次同士、週次同士）に限る。基準が曖昧なら聞き返す。
+- 価格帯は当期のASPで判定する。アプリは数量の増減率、数量シェアと金額シェアの差（pt）、ASPの増減率を計算し、比較期間がないモデルを「新規」、比較期間のASPでは別の価格帯になるモデルを「価格帯変更」と表示する。比較期間にだけあるモデルは表示せず件数だけ示す。比較期間のデータが未収録なら差分なしで表示する。
+- `chart.compare_label` に比較基準と比較期間（例: `前月比（2026年9月）`）を記載し、`context` にも当期と比較期間を書く。
+
+```sql
+-- 例: 米国の月次PriceMapの前月比較。期間は説明用。
+WITH base AS (
+  SELECT CASE WHEN YEARMONTH = 202502 THEN 'current' ELSE 'previous' END AS period,
+         LOCATION AS country, CURRENCY AS currency, BRAND_MAIN AS brand,
+         MODEL AS model, PANEL_TYPE AS panel, UNITS AS units, VALUE_IN_LC AS value
+  FROM tv_monthly
+  WHERE LOCATION = 'USA' AND YEARMONTH IN (202502, 202501)
+),
+currencies AS (
+  SELECT DISTINCT country, currency FROM base WHERE period = 'current'
+),
+bands AS (
+  SELECT DISTINCT c.country, c.currency, t.PRICE_RANGE_IN_LC AS price_band
+  FROM tv_monthly t
+  JOIN currencies c ON t.LOCATION = c.country AND t.CURRENCY = c.currency
+),
+market AS (
+  SELECT period, country, currency,
+         CASE WHEN COUNT(units) = COUNT(*) THEN SUM(units) END AS units,
+         CASE WHEN COUNT(value) = COUNT(*) THEN SUM(value) END AS value
+  FROM base GROUP BY period, country, currency
+),
+models AS (
+  SELECT period, country, currency, brand, model, panel,
+         CASE WHEN COUNT(units) = COUNT(*) THEN SUM(units) END AS units,
+         CASE WHEN COUNT(value) = COUNT(*) THEN SUM(value) END AS value
+  FROM base GROUP BY period, country, currency, brand, model, panel
+)
+SELECT 'band' AS record_type, country, currency, price_band,
+       CAST(NULL AS STRING) AS brand, CAST(NULL AS STRING) AS model, CAST(NULL AS STRING) AS panel,
+       CAST(NULL AS DOUBLE) AS units, CAST(NULL AS DOUBLE) AS value, CAST(NULL AS STRING) AS period
+FROM bands
+UNION ALL
+SELECT 'market', country, currency, NULL, NULL, NULL, NULL, units, value, period
+FROM market
+UNION ALL
+SELECT 'model', country, currency, NULL, brand, model, panel, units, value, period
+FROM models
+```
+
+chart: `{"type":"price_map","compare_label":"前月比（2025年1月）","context":"米国、2025年2月（比較: 2025年1月）、現地通貨のモデル平均ASP。シェアの分母は各月の米国TV市場全体"}`
+
+当期にデータがあれば、通貨は当期の通貨を使う。比較期間の通貨が当期と異なる場合は現地通貨で比較せず、米ドルなどの共通通貨での比較を提案する。

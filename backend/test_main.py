@@ -347,6 +347,8 @@ class ChatTests(unittest.TestCase):
             self.assertEqual(analysis["chart"]["type"], "stacked_bar_100")
             planner_call, summary_call = ai.chat.completions.create.call_args_list
             self.assertEqual(planner_call.kwargs["response_format"], {"type": "json_object"})
+            self.assertEqual(planner_call.kwargs["reasoning_effort"], "medium")
+            self.assertEqual(summary_call.kwargs["reasoning_effort"], "medium")
             system = planner_call.kwargs["messages"][0]["content"]
             self.assertIn("sample_sales", system)
             self.assertIn("分母には", system)
@@ -680,6 +682,30 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(analysis["chart"]["price_bands"], ["A. 100 +"])
         self.assertEqual((analysis["chart"]["price_country"], analysis["chart"]["price_currency"]), ("USA", "USD"))
         self.assertEqual(analysis["rows"], [["A. 100 +", "A", "M1", "LCD", 100.0, 10.0, 10.0, 10.0]])
+
+    def test_price_map_comparison_requires_label_and_returns_differences(self) -> None:
+        sql = (
+            "SELECT * FROM (VALUES "
+            "('band', 'USA', 'USD', 'A. 100 +', NULL, NULL, NULL, NULL, NULL, NULL), "
+            "('market', 'USA', 'USD', NULL, NULL, NULL, NULL, 100.0, 10000.0, 'current'), "
+            "('market', 'USA', 'USD', NULL, NULL, NULL, NULL, 50.0, 5000.0, 'previous'), "
+            "('model', 'USA', 'USD', NULL, 'A', 'M1', 'LCD', 10.0, 1000.0, 'current'), "
+            "('model', 'USA', 'USD', NULL, 'A', 'M1', 'LCD', 4.0, 400.0, 'previous')) "
+            "AS t(record_type, country, currency, price_band, brand, model, panel, units, value, period)"
+        )
+        for label, status in ((None, 502), ("前月比（2025年1月）", 200)):
+            chart = {"type": "price_map", "context": "米国", "compare_label": label}
+            with self.subTest(label=label), patch.object(main, "OpenAI") as factory:
+                ai = factory.return_value.__enter__.return_value
+                ai.chat.completions.create.side_effect = [
+                    plan(action="query", sql=sql, title="PriceMap", chart=chart), reply("集計結果"),
+                ]
+                response = self.post([{"role": "user", "content": "米国のPriceMapを前月比で"}])
+                self.assertEqual(response.status_code, status)
+                if status == 200:
+                    analysis = response.json()["analysis"]
+                    self.assertEqual(analysis["chart"]["compare_label"], label)
+                    self.assertEqual(analysis["rows"][0][8:], [150.0, 2.0, 2.0, 0.0, None])
 
     def test_price_map_and_hit_list_return_requested_currency(self) -> None:
         cases = [

@@ -7,7 +7,7 @@ from openpyxl import Workbook
 
 import analytics
 import main
-from price_map import REQUIRED_COLUMNS, parse_price_band, prepare_price_map
+from price_map import COMPARE_COLUMNS, REQUIRED_COLUMNS, parse_price_band, prepare_price_map
 
 
 def result(rows: list[list]) -> dict:
@@ -168,6 +168,71 @@ class PriceMapTests(unittest.TestCase):
         self.assertEqual(missing_result["rows"][0][0:6], [None, "A", "Missing", "LCD / OLED", None, 10])
         self.assertIsNone(missing_result["rows"][0][7])
         self.assertTrue(any("価格帯不明" in warning for warning in missing_warnings))
+
+    def test_comparison_adds_changes_new_band_changed_and_dropped_models(self) -> None:
+        def compared(kind: str, period: str | None, *values) -> list:
+            return [kind, "USA", "USD", *values, period]
+
+        rows = [
+            compared("band", None, "A. 100 +", None, None, None, None, None),
+            compared("band", None, "B. 0 < 100", None, None, None, None, None),
+            compared("market", "current", None, None, None, None, 100, 10000),
+            compared("market", "previous", None, None, None, None, 50, 4000),
+            compared("model", "current", None, "A", "M1", "LCD", 20, 3000),
+            compared("model", "previous", None, "A", "M1", "LCD", 10, 900),
+            compared("model", "current", None, "A", "M2", "LCD", 10, 500),
+            compared("model", "previous", None, "B", "Gone", "LCD", 5, 500),
+        ]
+        prepared, _, warnings = prepare_price_map({**result(rows), "columns": [*REQUIRED_COLUMNS, "period"]})
+        self.assertEqual(prepared["columns"], COMPARE_COLUMNS)
+        mapped = {row[2]: row for row in prepared["rows"]}
+        m1 = mapped["M1"]
+        self.assertEqual(m1[:8], ["A. 100 +", "A", "M1", "LCD", 150, 20, 20, 30])
+        self.assertEqual(m1[8:12], [100, 0, 7.5, 66.66666666666667])
+        self.assertEqual(m1[12], "band_changed")
+        self.assertEqual(mapped["M2"][8:], [None, None, None, None, "new"])
+        self.assertTrue(any("比較期間にのみ" in warning and "1件" in warning for warning in warnings))
+
+    def test_comparison_without_previous_data_keeps_standard_columns(self) -> None:
+        rows = [[*band("A. 0 +"), None],
+                ["market", "USA", "USD", None, None, None, None, 10, 100, "current"],
+                [*model("A", "M1", "LCD", 10, 100), "current"]]
+        prepared, _, warnings = prepare_price_map({**result(rows), "columns": [*REQUIRED_COLUMNS, "period"]})
+        self.assertEqual(prepared["columns"], main.PRICE_MAP_COLUMNS)
+        self.assertTrue(any("差分は表示していません" in warning for warning in warnings))
+        for invalid in ([*model("A", "M1", "LCD", 1, 1), "past"], [*model("A", "M2", "LCD", 1, 1), "previous"]):
+            with self.subTest(row=invalid), self.assertRaises(HTTPException):
+                prepare_price_map({**result([*rows, invalid]), "columns": [*REQUIRED_COLUMNS, "period"]})
+
+    def test_knowledge_comparison_sql_returns_both_periods(self) -> None:
+        knowledge = (main.KNOWLEDGE_DIR / "analysis_knowledge" / "price_map.md").read_text(encoding="utf-8")
+        sql = knowledge.split("-- 例: 米国の月次PriceMapの前月比較。期間は説明用。", 1)[1].split("```", 1)[0].strip()
+        with tempfile.TemporaryDirectory() as directory:
+            workbook = Workbook()
+            sheet = workbook.active
+            assert sheet is not None
+            sheet.append(["LOCATION", "CURRENCY", "BRAND_MAIN", "MODEL", "PANEL_TYPE",
+                          "UNITS", "VALUE_IN_LC", "YEARMONTH", "PRICE_RANGE_IN_LC"])
+            for row in [
+                ("USA", "USD", "A", "M1", "LCD", 10, 1500, 202502, "A. 100 +"),
+                ("USA", "USD", "A", "M1", "LCD", 5, 400, 202501, "B. 0 < 100"),
+                ("USA", "USD", "B", "M2", "LCD", 10, 500, 202502, "B. 0 < 100"),
+                ("USA", "USD", "B", "Old", "LCD", 5, 100, 202501, "B. 0 < 100"),
+                ("USA", "USD", "B", "Older", "LCD", 5, 100, 202412, "B. 0 < 100"),
+            ]:
+                sheet.append(row)
+            workbook.save(Path(directory) / "tv_monthly.xlsx")
+            workbook.close()
+            raw = analytics.DataStore(Path(directory)).run_query(sql)
+        prepared, _, warnings = prepare_price_map(raw)
+        mapped = {row[2]: row for row in prepared["rows"]}
+        self.assertEqual(set(mapped), {"M1", "M2"})
+        self.assertEqual(mapped["M1"][8], 100)
+        self.assertAlmostEqual(mapped["M1"][9], 100 * 10 / 20 - 100 * 5 / 10)
+        self.assertEqual(mapped["M1"][12], "band_changed")
+        self.assertEqual(mapped["M2"][12], "new")
+        self.assertEqual(mapped["M2"][8], None)
+        self.assertTrue(any("1件" in warning for warning in warnings))
 
 
 if __name__ == "__main__":

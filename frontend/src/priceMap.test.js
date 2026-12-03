@@ -118,3 +118,44 @@ test("price band background color changes without changing the displayed data", 
     await server.close();
   }
 });
+
+test("shows comparison changes with signs, colors and status labels", async () => {
+  const server = await createServer({
+    root: fileURLToPath(new URL("..", import.meta.url)),
+    configFile: false,
+    esbuild: { jsx: "automatic" },
+    optimizeDeps: { noDiscovery: true, include: [] },
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+  });
+  try {
+    const { default: PriceMap } = await server.ssrLoadModule("/src/PriceMap.jsx");
+    const columns = ["price_band", "brand", "model", "panel", "asp", "units", "unit_share", "value_share",
+      "units_change_pct", "unit_share_diff", "value_share_diff", "asp_change_pct", "compare_status"];
+    const analysis = {
+      title: "PriceMap",
+      columns,
+      rows: [
+        ["A. 100 +", "SONY", "A1", "LCD", 150, 20, 20, 30, 100, -0.04, -2.5, 66.666, "band_changed"],
+        ["A. 100 +", "SONY", "A2", "LCD", 120, 5, 5, 6, null, null, null, null, "new"],
+      ],
+      chart: { price_bands: ["A. 100 +"], price_country: "USA", price_currency: "USD", context: "米国",
+        compare_label: "前月比（2025年1月）" },
+    };
+    const html = renderToStaticMarkup(React.createElement(PriceMap, { analysis }));
+    assert.match(html, /比較基準：前月比（2025年1月）/);
+    assert.match(html, /color:rgb\(30,120,230\)">\+100\.0%/);
+    assert.match(html, /color:rgb\(225,75,65\)">−2\.5pt/);
+    assert.match(html, /class="price-map-change">0\.0pt/);
+    assert.match(html, /\+66\.7%/);
+    assert.match(html, /価格帯変更/);
+    assert.match(html, /新規/);
+    const plain = renderToStaticMarkup(React.createElement(PriceMap, { analysis: {
+      ...analysis, columns: columns.slice(0, 8), rows: analysis.rows.map((row) => row.slice(0, 8)),
+      chart: { ...analysis.chart, compare_label: null },
+    } }));
+    assert.doesNotMatch(plain, /比較基準|price-map-change|新規/);
+  } finally {
+    await server.close();
+  }
+});

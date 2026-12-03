@@ -276,6 +276,8 @@ svg { display: block; width: 24px; height: 24px; }
 .message-content .price-map-table th, .message-content .price-map-table td { min-width: 5em; padding: .3em .5em; border: 1px solid #d5dbe5; text-align: left; vertical-align: top; white-space: nowrap; }
 .message-content .price-map-table th { font-weight: 600; }
 .message-content .price-map-table td.numeric { text-align: right; font-variant-numeric: tabular-nums; }
+.message-content .price-map-change { display: block; font-size: .85em; }
+.message-content .price-map-status { display: block; width: fit-content; margin-top: .15em; padding: 0 .4em; border: 1px solid currentColor; border-radius: 4px; font-size: .8em; }
 .message-content .price-map-table tbody th { background: #fff; }
 .message-content .price-map-table tbody:nth-of-type(even) th, .message-content .price-map-table tbody:nth-of-type(even) td { background: var(--price-map-band-color, #fffbd9); }
 .message-content .price-map-table.price-map-custom-band tbody:nth-of-type(even) th, .message-content .price-map-table.price-map-custom-band tbody:nth-of-type(even) td { color: var(--price-map-band-text-color); }
