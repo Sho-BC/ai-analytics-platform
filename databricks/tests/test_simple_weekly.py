@@ -17,13 +17,17 @@ SIMPLE = ROOT / "databricks" / "simple"
 WEEKLY_SAMPLE = ROOT / "data" / "local" / "ai_sample" / "TV" / "Weekly" / "tv-market-weekly-test-data.xlsx"
 
 
-def notebook_config(name, selected=None):
+def notebook_config(name, selected=None, catalog=None):
     class Widgets:
+        def __init__(self):
+            self.values = {}
+
         def dropdown(self, name, default, choices, label):
-            self.value = default if selected is None else selected
+            override = catalog if name == "catalog" else selected
+            self.values[name] = default if override is None else override
 
         def get(self, name):
-            return self.value
+            return self.values[name]
 
     text = (SIMPLE / name).read_text(encoding="utf-8")
     cell = text.split("# COMMAND ----------", 2)[1]
@@ -34,6 +38,24 @@ def notebook_config(name, selected=None):
 
 
 class WeeklyNotebookTests(unittest.TestCase):
+    def test_view_catalog_routes_all_sources_and_target_together(self):
+        for catalog in ("dbw_gfkpoc_prod_jpe", "dbw_gfkpoc_dev"):
+            for dataset in ("tv_monthly", "tv_weekly"):
+                with self.subTest(catalog=catalog, dataset=dataset):
+                    config = notebook_config("02_build_ai_view.py", dataset, catalog=catalog)
+                    self.assertEqual(config["RAW_TABLE"], f"{catalog}.raw.{dataset}")
+                    self.assertEqual(config["AI_VIEW"], f"{catalog}.ai.{dataset}")
+                    self.assertEqual(config["COLUMN_SETTINGS"], f"{catalog}.knowledge.ai_view_columns")
+                    self.assertEqual(config["PRICE_TIER_MASTER"], f"{catalog}.master.price_tier_threshold")
+                    self.assertEqual(config["SALES_COMPANY_MASTER"], f"{catalog}.master.location_sales_company")
+        default = notebook_config("02_build_ai_view.py")
+        self.assertEqual(default["AI_VIEW"], "dbw_gfkpoc_prod_jpe.ai.tv_monthly")
+
+    def test_view_rejects_unconfigured_catalogs(self):
+        for catalog in ("", "unknown", "dbw_gfkpoc_dev.raw", "dbw_gfkpoc_dev;DROP TABLE x"):
+            with self.subTest(catalog=catalog), self.assertRaisesRegex(ValueError, "未対応のカタログ"):
+                notebook_config("02_build_ai_view.py", catalog=catalog)
+
     def test_selected_dataset_targets_separate_raw_and_view(self):
         monthly = notebook_config("01_load_raw.py")
         weekly = notebook_config("01_load_raw.py", "tv_weekly")

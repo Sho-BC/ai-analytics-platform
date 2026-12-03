@@ -4,6 +4,7 @@
 # MAGIC Rawテーブルから、AIが参照するビューを作ります。
 # MAGIC
 # MAGIC `dataset_id` で `tv_monthly` または `tv_weekly` を選び、対応するRawテーブルからAIビューを作ります。
+# MAGIC `catalog` で本番・開発のカタログを指定します。Raw・マスタ・列設定・作成先はすべて同じカタログを使います。
 # MAGIC
 # MAGIC - ビューに出す列・型・説明は、ナレッジの列設定 `knowledge.ai_view_columns`（管理画面から編集）に従います。
 # MAGIC   `enabled = true` の列だけを、`ordinal` の順に出します。
@@ -11,7 +12,11 @@
 
 # COMMAND ----------
 
-CATALOG = "dbw_gfkpoc_prod_jpe"
+CATALOGS = ["dbw_gfkpoc_prod_jpe", "dbw_gfkpoc_dev"]
+dbutils.widgets.dropdown("catalog", "dbw_gfkpoc_prod_jpe", CATALOGS, "カタログ")
+CATALOG = dbutils.widgets.get("catalog").strip()
+if CATALOG not in CATALOGS:
+    raise ValueError(f"未対応のカタログです: {CATALOG}")
 dbutils.widgets.dropdown("dataset_id", "tv_monthly", ["tv_monthly", "tv_weekly"], "データセット")
 DATASET_ID = dbutils.widgets.get("dataset_id").strip()
 VIEW_COMMENTS = {"tv_monthly": "TV市場の月次販売実績", "tv_weekly": "TV市場の週次販売実績"}

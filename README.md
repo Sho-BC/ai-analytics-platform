@@ -185,7 +185,9 @@ cd backend
 ### シンプル版（まずはこちら）
 
 `databricks\simple` のSQLとNotebookを使います。
-現在は本番カタログ `dbw_gfkpoc_prod_jpe` を指定しています。別の環境で使う場合は、SQL内のカタログ名と各Notebook冒頭の `CATALOG` を変更してください。
+現在は本番カタログ `dbw_gfkpoc_prod_jpe` を指定しています。`02_build_ai_view.py` は `catalog` パラメーターで本番 `dbw_gfkpoc_prod_jpe` または開発 `dbw_gfkpoc_dev` を選択でき、Raw・マスタ・列設定・AIビューの作成先をまとめて切り替えます。それ以外のSQL・Notebookを別環境で使う場合は、SQL内のカタログ名とNotebook冒頭の `CATALOG` を変更してください。
+
+開発用ビュー反映Jobは本番とは別に作成し、`catalog=dbw_gfkpoc_dev` をJobパラメーターに明示してください。`dataset_id` は管理画面から渡す月次・週次の選択を使います。互換性のため、`catalog` を指定しない場合の既定値は本番です。開発用Notebookを手動実行する場合も、先に設定セルで `catalog` を開発に選び、参照先・作成先を確認してください。「すべて実行」は確認前に使いません。開発用Jobの実行ユーザーには開発カタログに必要な権限だけを付与し、本番への書き込みを許可しないでください。NotebookのコードはGitで共通管理し、開発用フォルダーに配置して検証後、同じ版を本番へ反映します。
 
 | ファイル | 内容 |
 | --- | --- |
